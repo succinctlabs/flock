@@ -64,26 +64,40 @@ Throughput in thousands of hashes per second (`k hashes/s`; higher is better):
 | BLAKE3 | 262144 | 64.8 | 629.8 |
 
 Hash proving throughput on an **Apple M4 Max** (10 performance + 4 efficiency
-cores, 36 GB RAM), measured on macOS on 2026-10-25 with the AG zerocheck (the
-aarch64 default). Multi-threaded runs use the 10 performance cores:
+cores, 36 GB RAM), measured on macOS on 2026-11-29 at commit `6806edc` with the
+AG zerocheck (the aarch64 default). Multi-threaded runs use 10 threads, matching
+the performance-core count. The machine was not idle: a macOS background
+process was using about two cores before and after the run.
+
+**The MiniSHAKE128 figures are preliminary**: they come from a prototype encoder
+([ePrint 2026/2363](https://eprint.iacr.org/2026/2363)) on the `minishake-bench`
+branch. MiniSHAKE128 has not been measured on the x86-64 machine above.
 
 | Hash | Batch | 1T | 10T |
 |---|---:|---:|---:|
-| SHA-256 | 1024 | 12.6 | 54.7 |
-| SHA-256 | 4096 | 30.9 | 156.0 |
-| SHA-256 | 16384 | 43.2 | 262.7 |
-| SHA-256 | 65536 | 56.5 | 431.7 |
-| SHA-256 | 262144 | 58.2 | 497.9 |
-| BLAKE3 | 1024 | 19.2 | 84.0 |
-| BLAKE3 | 4096 | 52.1 | 228.0 |
-| BLAKE3 | 16384 | 68.0 | 384.7 |
-| BLAKE3 | 65536 | 118.9 | 817.1 |
-| BLAKE3 | 262144 | 123.1 | 957.7 |
+| SHA-256 | 1024 | 12.8 | 58.6 |
+| SHA-256 | 4096 | 32.9 | 159.6 |
+| SHA-256 | 16384 | 47.7 | 287.5 |
+| SHA-256 | 65536 | 61.9 | 462.6 |
+| SHA-256 | 262144 | 64.0 | 527.6 |
+| BLAKE3 | 1024 | 19.8 | 89.9 |
+| BLAKE3 | 4096 | 54.7 | 219.7 |
+| BLAKE3 | 16384 | 75.7 | 403.9 |
+| BLAKE3 | 65536 | 130.1 | 878.8 |
+| BLAKE3 | 262144 | 135.2 | 1078.4 |
+| MiniSHAKE128 | 1024 | 33.6 | 106.9 |
+| MiniSHAKE128 | 4096 | 86.1 | 283.5 |
+| MiniSHAKE128 | 16384 | 91.0 | 429.5 |
+| MiniSHAKE128 | 65536 | 151.3 | 976.8 |
+| MiniSHAKE128 | 262144 | 153.5 | 1174.7 |
 
 The figures measure the full default prover — the union AG zerocheck on
 aarch64, the RS zerocheck (`prove_fast`) elsewhere — including witness
 generation and proof construction. SHA-256 and BLAKE3 count compression
-functions. “Batch” is the number of
+functions. MiniSHAKE128 counts hashes of a 64-byte message to a 32-byte digest
+(`D = 0x01`), each a single Keccak-p[800, 12] permutation. The rows are
+therefore not all full-hash rates: a full SHA-256 hash of a 64-byte message
+takes two compressions because of padding. “Batch” is the number of
 independent hash operations proved together. Each value is the best of three
 measured proofs after one untimed warm-up; the warm-up proof is also verified.
 The SHA-256 and
