@@ -2955,6 +2955,8 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn padded_arms_match_dense_and_ignore_dirty_padding() {
+        use sha2::{Digest, Sha256};
+
         let m = 16usize;
         let spec = PaddingSpec::from_runs(vec![
             PaddingRun {
@@ -3007,6 +3009,20 @@ mod tests {
         let padded = prove_round1_banks_padded(&ad, &bd, &cd, &eq, &cov);
         assert_eq!(dense.0, padded.0, "round-1 message");
         assert_eq!(dense.1, padded.1, "s_hat_v_c capture");
+
+        // The digest is the round-1 output of the aarch64 kernel at d5050a6.
+        // It covers the AB and C messages, then the `s_hat_v_c` capture.
+        let (message, capture) = &padded;
+        let mut hash = Sha256::new();
+        for value in message.ab_fresh.iter().chain(&message.c_msg).chain(capture) {
+            hash.update(value.lo.to_le_bytes());
+            hash.update(value.hi.to_le_bytes());
+        }
+        assert_eq!(
+            format!("{:x}", hash.finalize()),
+            "3f61ad2288151b0af29c0d15a5988cfe2dcd66e8846b1f82a3f0d36f302953fe",
+            "round-1 output differs from the aarch64 reference"
+        );
 
         // Kernel level, the fold + first message, at a decoded point.
         let seed = [3u8; 32];
