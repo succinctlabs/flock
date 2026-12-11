@@ -51,9 +51,6 @@ pub mod round1;
 #[rustfmt::skip]
 mod sage_data;
 mod sampling;
-#[cfg(target_arch = "aarch64")]
-#[rustfmt::skip]
-mod slp_derived;
 mod tables;
 
 #[cfg(test)]
