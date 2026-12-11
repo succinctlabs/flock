@@ -1,23 +1,25 @@
-//! Production round-1 AG-code univariate round message kernel — eq-folded encode·product·fold, fused
-//! AB+C in a single pass over the witness.
+//! The first round of the AG zerocheck folds the products of A and B
+//! and the values of C with one `eq` weight per block.
 //!
-//! Lifted verbatim from `benches/urm_bitslice.rs` (auto-generated genus-95
-//! by-point encode `M` (160×64) + Hasse/Leibniz product + GHASH fold), which is
-//! cross-checked byte-identical to a scalar reference. `aarch64`/NEON only (the
-//! production target); the packed-witness input path, the eq-from-`r` derivation,
-//! the 160→222 layout bridge, the `product_code_message` cross-check, and Metal
-//! land in later M1/M3 steps.
+//! Each block contains 128 rows of 64 bits. Transposing it gives 64 planes
+//! of 128 bits each. The generated encoder operates on these planes.
+//! The 128-bit path uses NEON on aarch64 and SSE2 on x86-64.
 //!
-//! Output is the 160 by-point FRESH product-code coordinates
-//! (D¹·64 | D²·64 | D³·32, two garbage rows at the D³ points 28/31). The 64
-//! systematic "value" coordinates are the raw witness product; the verifier
-//! reconstructs them from the zerocheck identity, so they are not emitted here.
+//! The fused kernels return 160 product coordinates and two C banks.
+//! The prover uses the first 158 product coordinates and the sum of the
+//! banks for the message. The opening needs the two banks separately.
 //!
 //! The packed SLP kernels use the complete 1024-byte blocks in A and ignore
 //! trailing bytes. B and C need only cover the bytes used by those blocks.
 
+#[cfg(target_arch = "aarch64")]
 mod aarch64;
+#[cfg(target_arch = "x86_64")]
+mod x86_64;
+#[cfg(target_arch = "aarch64")]
 use aarch64 as simd;
+#[cfg(target_arch = "x86_64")]
+use x86_64 as simd;
 
 use std::sync::OnceLock;
 
@@ -325,7 +327,7 @@ pub fn blocks_from_packed(packed: &[u8]) -> Vec<[Plane; 64]> {
     );
     let n = packed.len() / 1024;
     let z = unsafe { splat_u8(0) };
-    // NEON bit-transpose, pairing two 64-bit-message blocks into one 128-wide
+    // SIMD bit-transpose, pairing two 64-bit-message blocks into one 128-wide
     // `transpose_128x128` so the transpose runs at full utilization (no zero
     // padding). Halves the transpose calls vs one-block-per-pass.
     let mut out: Vec<[Plane; 64]> = Vec::with_capacity(n);
@@ -742,7 +744,7 @@ pub fn round1_straight_line_program_packed_banks(
 /// Paired-c transpose (`transpose_128x128_2src` on `(c[base0], c[base1])`) with
 /// the eq-fold done straight from the registers in pass B, using the two-bank
 /// c-split of [`fold_c_banks`]:
-/// each plane is masked into its even/odd-index halves in NEON registers and
+/// each plane is masked into its even/odd-index halves in SIMD registers and
 /// each half is eq-multiplied unreduced into its bank. Same pass structure —
 /// the `pc` buffer never exists.
 fn transpose_fold_c_banks_2src(
@@ -805,7 +807,7 @@ fn transpose_fold_c_banks_2src(
 
 /// PROTOTYPE fused [`round1_straight_line_program_packed_banks`]: fused product+fold (no `prod`
 /// buffer), banked c-fold straight out of the c-transpose registers (no `pc`
-/// buffer), NEON-resident lazy reduction (reduce once per chunk). Bit-identical
+/// buffer), SIMD-resident lazy reduction (reduce once per chunk). Bit-identical
 /// to [`round1_straight_line_program_packed_banks`] on `(res, bank0, bank1)`.
 pub fn round1_straight_line_program_packed_banks_fused(
     a_packed: &[u8],

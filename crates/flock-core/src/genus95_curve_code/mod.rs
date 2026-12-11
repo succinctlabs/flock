@@ -46,7 +46,7 @@ mod field;
 mod messages;
 mod product;
 mod rng;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub mod round1;
 #[rustfmt::skip]
 mod sage_data;
