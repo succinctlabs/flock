@@ -31,11 +31,12 @@ use crate::{
     scratch::{give_f128, take_f128},
     zerocheck::univariate_skip_optimized::round1_shift_reduce_extract_c_packed_padded_with_s_hat_v,
 };
-// The AG-skip prover half (round-1 kernel drivers, friendly-Horner tail,
-// r1 nonce grind) is only reachable from aarch64-gated entry points; the
-// verifier half is cross-arch. Silence the resulting dead-code cascade on
-// non-aarch64 lint legs at the module level — aarch64 keeps full detection.
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+// Keep unused code warnings on targets with an AG round 1 kernel.
+// Other targets still need the verifier.
+#[cfg_attr(
+    not(any(target_arch = "aarch64", target_arch = "x86_64")),
+    allow(dead_code)
+)]
 pub mod ag_skip;
 pub mod multilinear;
 pub mod univariate_skip;

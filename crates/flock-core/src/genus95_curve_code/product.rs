@@ -36,9 +36,11 @@ fn extend_base_message_with_tables(tables: &Tables, message: BaseMessage) -> Ext
     apply_extended_byte_table(&tables.extended_byte_table, message.0)
 }
 
-// On non-aarch64 the only non-test caller chain (`round1::derived_m` → the
-// NEON round-1 kernels) is compiled out, so the lib build sees this as dead.
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+// Only targets with an AG round 1 kernel call this outside tests.
+#[cfg_attr(
+    not(any(target_arch = "aarch64", target_arch = "x86_64")),
+    allow(dead_code)
+)]
 #[inline(always)]
 pub(crate) fn extended_base_product_message(message: BaseMessage) -> ProductMessage {
     let extended = extend_base_message_with_tables(&TABLES, message);

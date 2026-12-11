@@ -87,12 +87,9 @@ pub(super) fn test_config() -> TowerConfig {
     }
 }
 
-/// Phase B flip-in-place (docs/ag-recursion-plan.md): the chain leaf proves
-/// under the AG-skip boolean zerocheck wherever the round-1 prover kernel
-/// exists (aarch64 NEON); elsewhere it stays RS until Phase F ports the
-/// kernel. Private on purpose — the endgame deletes the RS arm rather than
-/// growing `TowerConfig`. `TOWER_LEAF_ZC=rs` forces the RS leaf for A/B
-/// measurement on aarch64.
+/// The tower leaf defaults to AG on aarch64. Set `TOWER_LEAF_ZC=rs`
+/// there to measure RS. The x86-64 tower still uses RS even though
+/// the union prover supports AG.
 pub(super) fn leaf_zerocheck_ag() -> bool {
     cfg!(target_arch = "aarch64") && !matches!(var("TOWER_LEAF_ZC").as_deref(), Ok("rs"))
 }
