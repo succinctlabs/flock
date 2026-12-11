@@ -12,6 +12,9 @@
 //! (D¹·64 | D²·64 | D³·32, two garbage rows at the D³ points 28/31). The 64
 //! systematic "value" coordinates are the raw witness product; the verifier
 //! reconstructs them from the zerocheck identity, so they are not emitted here.
+//!
+//! The packed SLP kernels use the complete 1024-byte blocks in A and ignore
+//! trailing bytes. B and C need only cover the bytes used by those blocks.
 
 use std::{
     arch::aarch64::{
@@ -468,6 +471,16 @@ pub fn round1_raw_packed(
 // bridge). Same four-Russians blocking the M2 evaluator already uses.
 // ---------------------------------------------------------------------------
 
+fn dense_block_count(a: &[u8], b: &[u8], c: &[u8], eq: &[F128]) -> usize {
+    let n = a.len() / 1024;
+    assert_eq!(eq.len(), n, "one eq weight per block");
+    assert!(
+        b.len() >= n * 1024 && c.len() >= n * 1024,
+        "short witness block"
+    );
+    n
+}
+
 /// Round-1 via the Paar straight-line encode (`super::slp_derived`): bit-slice
 /// a/b/c, run the SLP on planes, product, fold. No *output* transpose (the SLP
 /// works on planes directly; it pays an *input* transpose instead). Output
@@ -482,8 +495,7 @@ pub fn round1_straight_line_program_packed(
         "unfused SLP round-1",
         "round1_straight_line_program_packed_banks_fused"
     );
-    let n = a_packed.len() / 1024;
-    assert_eq!(eq.len(), n, "one eq weight per block");
+    let n = dense_block_count(a_packed, b_packed, c_packed, eq);
     let nthreads = current_num_threads().max(1);
     let chunk0 = n.div_ceil(8 * nthreads).max(1); // ~8 chunks/thread
     let chunk = chunk0 + (chunk0 & 1); // even, so the block-pair loop tiles each chunk exactly
@@ -705,8 +717,7 @@ pub fn round1_straight_line_program_packed_banks(
         "unfused banks round-1",
         "round1_straight_line_program_packed_banks_fused"
     );
-    let n = a_packed.len() / 1024;
-    assert_eq!(eq.len(), n, "one eq weight per block");
+    let n = dense_block_count(a_packed, b_packed, c_packed, eq);
     let nthreads = current_num_threads().max(1);
     let chunk0 = n.div_ceil(8 * nthreads).max(1);
     let chunk = chunk0 + (chunk0 & 1);
@@ -865,8 +876,7 @@ pub fn round1_straight_line_program_packed_banks_fused(
     c_packed: &[u8],
     eq: &[F128],
 ) -> ([F128; 160], [F128; 64], [F128; 64]) {
-    let n = a_packed.len() / 1024;
-    assert_eq!(eq.len(), n, "one eq weight per block");
+    let n = dense_block_count(a_packed, b_packed, c_packed, eq);
     let nthreads = current_num_threads().max(1);
     let chunk0 = n.div_ceil(8 * nthreads).max(1);
     let chunk = chunk0 + (chunk0 & 1);
@@ -985,6 +995,19 @@ pub fn round1_straight_line_program_packed_banks_fused_padded(
     let n = a_packed.len() / 1024;
     assert_eq!(eq.len(), n, "one eq weight per block");
     assert_eq!(coverage.len(), n, "one coverage entry per block");
+    let complete = b_packed.len().min(c_packed.len()) / 1024;
+    if complete < n {
+        // Only Full blocks read the original slices with SIMD. Partial blocks
+        // copy their live bytes into scratch using checked slice indexing.
+        assert!(
+            !coverage[complete..].contains(&BlockCoverage::Full),
+            "short full block"
+        );
+    }
+    assert!(
+        n.saturating_sub(1) <= u32::MAX as usize,
+        "block index exceeds u32"
+    );
     let live: Vec<u32> = (0..n)
         .filter(|&o| !matches!(coverage[o], BlockCoverage::Dead))
         .map(|o| o as u32)
@@ -1271,6 +1294,77 @@ mod tests {
                 "SLP wbar != raw wbar (n={n})"
             );
         }
+    }
+
+    #[test]
+    fn packed_kernels_ignore_unused_bytes() {
+        use super::{
+            BlockCoverage, round1_straight_line_program_packed as message,
+            round1_straight_line_program_packed_banks as banked,
+            round1_straight_line_program_packed_banks_fused as fused,
+            round1_straight_line_program_packed_banks_fused_padded as padded,
+        };
+
+        let a = [0x53; 1025];
+        let b = [0x37; 1026];
+        let c = [0x13; 1027];
+        let eq = [F128::ONE];
+        let expected = round1_raw_packed(&a[..1024], &b[..1024], &c[..1024], &eq);
+        assert_eq!(message(&a, &b, &c, &eq), expected);
+        let banks = banked(&a[..1024], &b[..1024], &c[..1024], &eq);
+        assert_eq!(banked(&a, &b, &c, &eq), banks);
+        assert_eq!(fused(&a, &b, &c, &eq), banks);
+        assert_eq!(padded(&a, &b, &c, &eq, &[BlockCoverage::Full]), banks);
+
+        let coverage = [BlockCoverage::Partial(vec![(0, 9)]), BlockCoverage::Dead];
+        let a = [0x53; 2048];
+        let eq = [F128::ONE; 2];
+        assert_eq!(
+            padded(&a, &b[..2], &c[..2], &eq, &coverage),
+            padded(&a, &[0x37; 2048], &[0x13; 2048], &eq, &coverage)
+        );
+    }
+
+    fn padded_after_dead_block(b: &[u8], c: &[u8]) {
+        use super::{BlockCoverage, round1_straight_line_program_packed_banks_fused_padded};
+
+        round1_straight_line_program_packed_banks_fused_padded(
+            &[0; 2048],
+            b,
+            c,
+            &[F128::ONE; 2],
+            &[BlockCoverage::Dead, BlockCoverage::Full],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "short full block")]
+    fn padded_rejects_short_b_after_dead_block() {
+        padded_after_dead_block(&[0; 2047], &[0; 2048]);
+    }
+
+    #[test]
+    #[should_panic(expected = "short full block")]
+    fn padded_rejects_short_c_after_dead_block() {
+        padded_after_dead_block(&[0; 2048], &[0; 2047]);
+    }
+
+    #[test]
+    fn dense_kernels_reject_short_b_and_c() {
+        fn rejects<R>(kernel: fn(&[u8], &[u8], &[u8], &[F128]) -> R) {
+            let block = [0; 1024];
+            for (b, c) in [(1023, 1024), (1024, 1023)] {
+                let run = || {
+                    kernel(&block, &block[..b], &block[..c], &[F128::ONE]);
+                };
+                let panic = std::panic::catch_unwind(run).unwrap_err();
+                assert_eq!(panic.downcast_ref::<&str>(), Some(&"short witness block"));
+            }
+        }
+
+        rejects(super::round1_straight_line_program_packed);
+        rejects(super::round1_straight_line_program_packed_banks);
+        rejects(super::round1_straight_line_program_packed_banks_fused);
     }
 
     /// PROTOTYPE: the fused banks path ([`round1_straight_line_program_packed_banks_fused`]) is
