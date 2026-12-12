@@ -4,6 +4,9 @@
 //! Each block contains 128 rows of 64 bits. Transposing it gives 64 planes
 //! of 128 bits each. The generated encoder operates on these planes.
 //! The 128-bit path uses NEON on aarch64 and SSE2 on x86-64.
+//! With AVX-512F, AVX-512BW and VPCLMULQDQ, the fused kernels also
+//! process eight full blocks at a time. Each vector holds the same
+//! plane from four blocks. Both widths compile the same encoder.
 //!
 //! The fused kernels return 160 product coordinates and two C banks.
 //! The prover uses the first 158 product coordinates and the sum of the
@@ -14,6 +17,13 @@
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+mod avx512;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 #[cfg(target_arch = "aarch64")]
@@ -193,8 +203,8 @@ unsafe fn fold_c(cp: &[Plane; 64], eq: F128, wbar: &mut [F128; 64]) {
 
 /// Keep three sums for each product coordinate. For the low and high
 /// halves of `eq` and `x`, accumulate low times low, the XOR of the
-/// two cross products and high times high. Reduce after summing the
-/// contributions of every block in the chunk.
+/// two cross products and high times high. Both widths produce these
+/// same three parts before reduction.
 type UnredAcc = [WordPair; 3];
 
 /// Add the unreduced product of `eq` and `x` to one accumulator.
@@ -560,9 +570,8 @@ unsafe fn process_block(
     }
 }
 
-/// PROTOTYPE [`process_block`] with the fused product+fold ([`product_fold_bs`])
-/// — no `prod` buffer. The c-path is handled separately by the caller via
-/// [`transpose_fold_c_banks_2src`], so `cp` is gone too.
+/// Encode A and B for one block and accumulate their weighted product.
+/// The caller handles C separately so two blocks can share a transpose.
 #[inline]
 unsafe fn process_block_fused(
     a_packed: &[u8],
@@ -641,11 +650,9 @@ unsafe fn process_block_banks(
     }
 }
 
-/// [`round1_straight_line_program_packed`] that ALSO returns the two c-fold banks for `s_hat_v_c`
-/// capture (split by the 7th packing bit). `res` and `bank0 + bank1` are
-/// bit-identical to `round1_straight_line_program_packed`'s `(res, wbar)`. Kept separate from the
-/// hot `round1_straight_line_program_packed` so the standalone round-1 microbench path is
-/// untouched; production AG prove (which needs `s_hat_v_c`) calls this.
+/// Return the two C banks separately for the opening. Their sum equals
+/// `wbar` in [`round1_straight_line_program_packed`]. The fused kernels use
+/// this unfused implementation as their test reference.
 pub fn round1_straight_line_program_packed_banks(
     a_packed: &[u8],
     b_packed: &[u8],
@@ -805,10 +812,22 @@ fn transpose_fold_c_banks_2src(
     }
 }
 
-/// PROTOTYPE fused [`round1_straight_line_program_packed_banks`]: fused product+fold (no `prod`
-/// buffer), banked c-fold straight out of the c-transpose registers (no `pc`
-/// buffer), SIMD-resident lazy reduction (reduce once per chunk). Bit-identical
-/// to [`round1_straight_line_program_packed_banks`] on `(res, bank0, bank1)`.
+// Round up to a complete group. With six blocks per chunk the AVX-512
+// loop would never run, even on a long sequence of full blocks.
+const FULL_GROUP: usize = if cfg!(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+)) {
+    8
+} else {
+    2
+};
+
+/// Compute the same three arrays as [`round1_straight_line_program_packed_banks`].
+/// Both vector widths accumulate weighted products before field reduction.
+/// Reduction is linear over XOR, so each chunk reduces each coordinate once.
 pub fn round1_straight_line_program_packed_banks_fused(
     a_packed: &[u8],
     b_packed: &[u8],
@@ -818,7 +837,7 @@ pub fn round1_straight_line_program_packed_banks_fused(
     let n = dense_block_count(a_packed, b_packed, c_packed, eq);
     let nthreads = current_num_threads().max(1);
     let chunk0 = n.div_ceil(8 * nthreads).max(1);
-    let chunk = chunk0 + (chunk0 & 1);
+    let chunk = chunk0.next_multiple_of(FULL_GROUP);
     let nchunks = n.div_ceil(chunk);
     (0..nchunks)
         .into_par_iter()
@@ -834,6 +853,23 @@ pub fn round1_straight_line_program_packed_banks_fused(
             let mut bf = [z; 160];
             let mut pab = [z; 128];
             let mut o = start;
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            ))]
+            while end - o >= 8 {
+                avx512::full_blocks(
+                    [a_packed, b_packed, c_packed],
+                    eq,
+                    std::array::from_fn(|k| o + k),
+                    &mut res,
+                    &mut bank0,
+                    &mut bank1,
+                );
+                o += 8;
+            }
             while o + 1 < end {
                 let (cb0, cb1) = (o * 1024, (o + 1) * 1024);
                 transpose_fold_c_banks_2src(
@@ -913,16 +949,11 @@ pub fn round1_straight_line_program_packed_banks_fused(
         )
 }
 
-/// [`round1_straight_line_program_packed_banks_fused`] over a witness run-list: ONE parallel
-/// pass over the LIVE blocks only — Dead blocks are skipped (their honest
-/// contribution is zero), Partial blocks are cleansed into zeroed scratch
-/// inline ([`crate::zerocheck::cleanse_block`], so no declared-dead bit is
-/// ever read), and consecutive Full live blocks pair for the two-source
-/// c-transpose exactly like the dense kernel. The accumulation is XOR
-/// (char-2), so the changed visit order is value-identical; per-element
-/// cost matches the dense kernel — no per-segment call barriers (the
-/// segment-wrapper prototype paid ~450 rayon bridges at the envelope's
-/// per-column run structure and LOST to the dense scan).
+/// Run [`round1_straight_line_program_packed_banks_fused`] over live blocks.
+/// Keep the original block indices so each weight stays with its block
+/// across gaps. A group of eight full blocks can span several gaps.
+/// Copy only the live bits of each partial block into zeroed scratch
+/// before passing it to the 128-bit path.
 pub fn round1_straight_line_program_packed_banks_fused_padded(
     a_packed: &[u8],
     b_packed: &[u8],
@@ -961,7 +992,7 @@ pub fn round1_straight_line_program_packed_banks_fused_padded(
     // core's LAST chunk cannot hold the join (an E-core runs ~1/3 P speed).
     // Measured at m=32: round 1 −2.7 / −2.8 / −4.6 ms MT, 3/3.
     let chunk0 = nl.div_ceil(32 * nthreads).max(1);
-    let chunk = chunk0 + (chunk0 & 1);
+    let chunk = chunk0.next_multiple_of(FULL_GROUP);
     let nchunks = nl.div_ceil(chunk);
     let per_chunk = |ci: usize| -> ([F128; 160], [F128; 64], [F128; 64]) {
         let start = ci * chunk;
@@ -1004,11 +1035,34 @@ pub fn round1_straight_line_program_packed_banks_fused_padded(
         };
         let mut i = start;
         while i < end {
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            ))]
+            if let Some(group) = live[i..end].first_chunk::<8>() {
+                let blocks = group.map(|o| o as usize);
+                if blocks
+                    .iter()
+                    .all(|&o| matches!(coverage[o], BlockCoverage::Full))
+                {
+                    avx512::full_blocks(
+                        [a_packed, b_packed, c_packed],
+                        eq,
+                        blocks,
+                        &mut res,
+                        &mut bank0,
+                        &mut bank1,
+                    );
+                    i += 8;
+                    continue;
+                }
+            }
             let o = live[i] as usize;
             match &coverage[o] {
                 BlockCoverage::Full => {
-                    // Pair with the NEXT live entry when it is Full too
-                    // (2src transpose takes two independent offsets).
+                    // Two full blocks can share a C transpose even across a gap.
                     let o2 = if i + 1 < end { live[i + 1] as usize } else { o };
                     if i + 1 < end && matches!(coverage[o2], BlockCoverage::Full) {
                         transpose_fold_c_banks_2src(
@@ -1306,8 +1360,7 @@ mod tests {
         rejects(super::round1_straight_line_program_packed_banks_fused);
     }
 
-    /// PROTOTYPE: the fused banks path ([`round1_straight_line_program_packed_banks_fused`]) is
-    /// bit-identical to [`round1_straight_line_program_packed_banks`] on res + both banks.
+    /// Check each bank separately because the opening consumes both.
     #[test]
     fn round1_straight_line_program_banks_fused_matches_banks() {
         let mut rng = Rng(0xBA2C_F05E);
@@ -1340,6 +1393,59 @@ mod tests {
                 "fused banks != banks (n={n})"
             );
         }
+    }
+
+    #[test]
+    fn full_block_groups_match_unfused_banks_with_gaps_and_tails() {
+        use super::round1_straight_line_program_packed_banks_fused_padded;
+        use crate::zerocheck::BlockCoverage;
+
+        // With one worker, 531 live blocks give 24 per padded chunk on AVX-512.
+        // The first chunk starts with 17 full blocks across a gap, then a partial.
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| {
+                let n = 545;
+                let mut rng = Rng(0x5120_0128);
+                let [a, b, c]: [Vec<u8>; 3] =
+                    std::array::from_fn(|_| (0..n * 1024).map(|_| rng.next_u64() as u8).collect());
+                let eq = rng.f128_vec(n);
+                let reference = round1_straight_line_program_packed_banks(&a, &b, &c, &eq);
+                assert!(
+                    reference == round1_straight_line_program_packed_banks_fused(&a, &b, &c, &eq)
+                );
+
+                let coverage: Vec<_> = (0..n)
+                    .map(|i| match i % 41 {
+                        3 => BlockCoverage::Dead,
+                        18 => BlockCoverage::Partial(vec![(0, 8)]),
+                        _ => BlockCoverage::Full,
+                    })
+                    .collect();
+                let masked = [&a, &b, &c].map(|src| {
+                    let mut bytes = src.to_vec();
+                    let (blocks, _) = bytes.as_chunks_mut::<1024>();
+                    for (block, kind) in std::iter::zip(blocks, &coverage) {
+                        match kind {
+                            BlockCoverage::Full => {}
+                            BlockCoverage::Dead => block.fill(0),
+                            BlockCoverage::Partial(_) => block[1..].fill(0),
+                        }
+                    }
+                    bytes
+                });
+                let reference = round1_straight_line_program_packed_banks(
+                    &masked[0], &masked[1], &masked[2], &eq,
+                );
+                assert!(
+                    reference
+                        == round1_straight_line_program_packed_banks_fused_padded(
+                            &a, &b, &c, &eq, &coverage
+                        )
+                );
+            });
     }
 
     /// The two-bank c-fold ([`round1_straight_line_program_packed_banks`]) reconstitutes the same
