@@ -113,9 +113,8 @@ const FLAVOR_R1CS_LIGERITO_AG: u8 = 6;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BundleFlavor {
     R1cs,
-    /// The AG-skip boolean zerocheck flavor (aarch64 only). The library's
-    /// `prove_fast` still emits the RS flavor; the BLAKE3 benchmark is what
-    /// defaults to AG on aarch64.
+    /// The union prover can produce this AG flavor on aarch64 and x86-64.
+    /// The library's `prove_fast` still uses the RS flavor.
     R1csAg,
     Mixed,
     /// A recursion-tower ROOT: statement + root outer proof/publics/
@@ -221,12 +220,9 @@ impl R1csProofBundleLigerito {
     }
 }
 
-/// [`R1csProofBundleLigerito`] with the **AG-skip** boolean zerocheck. The
-/// AG round-1 kernel is NEON, so this flavor exists on aarch64 only; the
-/// BLAKE3 benchmark defaults to it there, while the library's `prove_fast`
-/// stays on the RS bundle everywhere (x86 until the AVX-512 port,
-/// docs/ag-recursion-plan.md Phase F.1).
-/// Same commitment and merged opening; only the boolean zerocheck differs.
+/// [`R1csProofBundleLigerito`] with the AG zerocheck. The union prover
+/// supports this bundle on aarch64 and x86-64. Both flavors use the same
+/// commitment and merged opening.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct R1csProofBundleLigeritoAg {
     pub commitment: Commitment,

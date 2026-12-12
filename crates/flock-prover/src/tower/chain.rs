@@ -59,8 +59,7 @@ use crate::{
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum MixedProof {
     Rs(R1csProofCircuitMerged),
-    /// Constructed only where the AG round-1 prover kernel exists
-    /// (aarch64); the consuming arms are arch-independent.
+    /// Only the aarch64 tower produces this variant. All targets can consume it.
     #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     Ag(R1csProofCircuitMergedAg),
 }

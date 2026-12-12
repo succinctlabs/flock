@@ -1272,14 +1272,10 @@ impl Sha256HybridSetup {
         prove_fast_ligerito_union(&union, &self.pcs_params, vec![slot], challenger)
     }
 
-    /// [`Self::prove_fast`] with the **AG-skip** boolean zerocheck — the SAME
-    /// single-slot union commit, lincheck, and merged opening; only round 1
-    /// of the zerocheck differs. The preferred entry on aarch64 (measured
-    /// −5.8% end to end on the BLAKE3 twin at m=32). aarch64-only, because
-    /// the AG round-1 kernel is NEON SLP; x86 stays on [`Self::prove_fast`]
-    /// until the AVX-512 port lands (docs/ag-recursion-plan.md Phase F.1).
+    /// Prove with the AG zerocheck on aarch64 or x86-64. This uses the same
+    /// union commitment, lincheck and merged opening as [`Self::prove_fast`].
     /// Verify with [`Self::verify_union_ag`].
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub fn prove_fast_union_ag<Ch: flock_core::challenger::Challenger>(
         &self,
         compressions: &[([u32; 8], [u32; 16])],
@@ -1921,7 +1917,7 @@ mod tests {
     /// roundtrip + tamper rejection. The twin of the BLAKE3
     /// `prove_fast_union_ag_roundtrip` — same union transport and merged
     /// opening, AG round 1 on `SkipPoint::Ag` claim points.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     #[ignore] // Heavy — run with `cargo test sha2_prove_fast_union_ag_roundtrip -- --ignored`
     fn sha2_prove_fast_union_ag_roundtrip() {
