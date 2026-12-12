@@ -102,6 +102,21 @@ fn transpose_128x128_2src(
     base_hi: usize,
     dst: &mut [Plane; 128],
 ) {
+    transpose_pairs(lo, base_lo, hi, base_hi, |j, x, y| {
+        dst[j] = x;
+        dst[64 + j] = y;
+    });
+}
+
+/// Emit the two sources together so the C fold can consume them in registers.
+#[inline(always)]
+fn transpose_pairs(
+    lo: &[u8],
+    base_lo: usize,
+    hi: &[u8],
+    base_hi: usize,
+    mut emit: impl FnMut(usize, Plane, Plane),
+) {
     unsafe {
         let (m4, m2, m1) = (splat_u8(0x0F), splat_u8(0x33), splat_u8(0x55));
         let mut ws = [0u8; 8 * 16 * 16];
@@ -138,8 +153,8 @@ fn transpose_128x128_2src(
                 v[i] = load_plane(ws.as_ptr().add((k * 16 + i) * 16));
             }
             transpose16x16(&mut v);
-            for c in 0..16 {
-                dst[c * 8 + k] = v[c];
+            for c in 0..8 {
+                emit(c * 8 + k, v[c], v[c + 8]);
             }
         }
     }
@@ -748,68 +763,38 @@ pub fn round1_straight_line_program_packed_banks(
         )
 }
 
-/// Paired-c transpose (`transpose_128x128_2src` on `(c[base0], c[base1])`) with
-/// the eq-fold done straight from the registers in pass B, using the two-bank
-/// c-split of [`fold_c_banks`]:
-/// each plane is masked into its even/odd-index halves in SIMD registers and
-/// each half is eq-multiplied unreduced into its bank. Same pass structure —
-/// the `pc` buffer never exists.
-fn transpose_fold_c_banks_2src(
-    c_packed: &[u8],
-    base0: usize,
-    base1: usize,
-    eq0: F128,
-    eq1: F128,
+/// Transpose one or two C blocks and accumulate the two parity banks directly.
+/// With a single source the upper half is unused. Both cases use the same
+/// transpose as the A and B inputs.
+#[inline(always)]
+fn transpose_fold_c_banks(
+    c: &[u8],
+    base: usize,
+    eq: F128,
+    second: Option<(usize, F128)>,
     bank0: &mut [UnredAcc; 64],
     bank1: &mut [UnredAcc; 64],
 ) {
-    unsafe {
-        let (m4, m2, m1) = (splat_u8(0x0F), splat_u8(0x33), splat_u8(0x55));
-        let even = splat_u64(C_EVEN_MASK);
-        let odd = splat_u64(C_ODD_MASK);
-        let mut ws = [0u8; 8 * 16 * 16];
-        for gi in 0..16usize {
-            let mut q = [splat_u8(0); 8];
-            for k in 0..8 {
-                let row = gi * 8 + k;
-                let l = load_half(c_packed.as_ptr().add(base0 + row * 8));
-                let h = load_half(c_packed.as_ptr().add(base1 + row * 8));
-                q[k] = join_halves(l, h);
-            }
-            for &(a, b) in &[(0, 4), (1, 5), (2, 6), (3, 7)] {
-                let t = q[a];
-                q[a] = select_bits(m4, t, shift_left_u8::<4>(q[b]));
-                q[b] = select_bits(m4, shift_right_u8::<4>(t), q[b]);
-            }
-            for &(a, b) in &[(0, 2), (1, 3), (4, 6), (5, 7)] {
-                let t = q[a];
-                q[a] = select_bits(m2, t, shift_left_u8::<2>(q[b]));
-                q[b] = select_bits(m2, shift_right_u8::<2>(t), q[b]);
-            }
-            for &(a, b) in &[(0, 1), (2, 3), (4, 5), (6, 7)] {
-                let t = q[a];
-                q[a] = select_bits(m1, t, shift_left_u8::<1>(q[b]));
-                q[b] = select_bits(m1, shift_right_u8::<1>(t), q[b]);
-            }
-            for k in 0..8 {
-                store_plane(ws.as_mut_ptr().add((k * 16 + gi) * 16), q[k]);
-            }
+    let other = second.map_or(base, |(offset, _)| offset);
+    transpose_pairs(c, base, c, other, |j, x, y| unsafe {
+        let mut fold = |plane, weight| {
+            let bits = as_words(plane);
+            mul_acc_unred(
+                &mut bank0[j],
+                weight,
+                and_words(bits, splat_u64(C_EVEN_MASK)),
+            );
+            mul_acc_unred(
+                &mut bank1[j],
+                weight,
+                and_words(bits, splat_u64(C_ODD_MASK)),
+            );
+        };
+        fold(x, eq);
+        if let Some((_, weight)) = second {
+            fold(y, weight);
         }
-        for k in 0..8usize {
-            let mut v = [splat_u8(0); 16];
-            for i in 0..16 {
-                v[i] = load_plane(ws.as_ptr().add((k * 16 + i) * 16));
-            }
-            transpose16x16(&mut v);
-            for c in 0..16 {
-                let x = as_words(v[c]);
-                let j = c * 8 + k;
-                let (jj, eq) = if c < 8 { (j, eq0) } else { (j - 64, eq1) };
-                mul_acc_unred(&mut bank0[jj], eq, and_words(x, even));
-                mul_acc_unred(&mut bank1[jj], eq, and_words(x, odd));
-            }
-        }
-    }
+    });
 }
 
 // Round up to a complete group. With six blocks per chunk the AVX-512
@@ -872,12 +857,11 @@ pub fn round1_straight_line_program_packed_banks_fused(
             }
             while o + 1 < end {
                 let (cb0, cb1) = (o * 1024, (o + 1) * 1024);
-                transpose_fold_c_banks_2src(
+                transpose_fold_c_banks(
                     c_packed,
                     cb0,
-                    cb1,
                     eq[o],
-                    eq[o + 1],
+                    Some((cb1, eq[o + 1])),
                     &mut bank0,
                     &mut bank1,
                 );
@@ -899,9 +883,7 @@ pub fn round1_straight_line_program_packed_banks_fused(
                 o += 2;
             }
             if o < end {
-                let mut pc = [z; 128];
-                let mut buf = [0u8; 128 * 16];
-                bitslice_block_into(c_packed, o * 1024, &mut buf, &mut pc);
+                transpose_fold_c_banks(c_packed, o * 1024, eq[o], None, &mut bank0, &mut bank1);
                 unsafe {
                     process_block_fused(
                         a_packed,
@@ -913,13 +895,6 @@ pub fn round1_straight_line_program_packed_banks_fused(
                         &mut bf,
                         &mut res,
                     );
-                    let even = splat_u64(C_EVEN_MASK);
-                    let odd = splat_u64(C_ODD_MASK);
-                    for k in 0..64 {
-                        let x = as_words(pc[k]);
-                        mul_acc_unred(&mut bank0[k], eq[o], and_words(x, even));
-                        mul_acc_unred(&mut bank1[k], eq[o], and_words(x, odd));
-                    }
                 }
             }
             let mut res_r = [F128::ZERO; 160];
@@ -1005,34 +980,6 @@ pub fn round1_straight_line_program_packed_banks_fused_padded(
         let mut af = [z; 160];
         let mut bf = [z; 160];
         let mut pab = [z; 128];
-        // The SINGLE path (a cleansed partial, or an unpaired full):
-        // the dense kernel's tail branch, source-parameterized so a
-        // 1024-byte scratch block passes with base 0.
-        let single = |a_src: &[u8],
-                      b_src: &[u8],
-                      c_src: &[u8],
-                      base: usize,
-                      eq_o: F128,
-                      af: &mut [Plane; 160],
-                      bf: &mut [Plane; 160],
-                      pab: &mut [Plane; 128],
-                      res: &mut [UnredAcc; 160],
-                      bank0: &mut [UnredAcc; 64],
-                      bank1: &mut [UnredAcc; 64]| {
-            let mut pc = [z; 128];
-            let mut buf = [0u8; 128 * 16];
-            bitslice_block_into(c_src, base, &mut buf, &mut pc);
-            unsafe {
-                process_block_fused(a_src, b_src, base, eq_o, pab, af, bf, res);
-                let even = splat_u64(C_EVEN_MASK);
-                let odd = splat_u64(C_ODD_MASK);
-                for k in 0..64 {
-                    let x = as_words(pc[k]);
-                    mul_acc_unred(&mut bank0[k], eq_o, and_words(x, even));
-                    mul_acc_unred(&mut bank1[k], eq_o, and_words(x, odd));
-                }
-            }
-        };
         let mut i = start;
         while i < end {
             #[cfg(all(
@@ -1065,12 +1012,11 @@ pub fn round1_straight_line_program_packed_banks_fused_padded(
                     // Two full blocks can share a C transpose even across a gap.
                     let o2 = if i + 1 < end { live[i + 1] as usize } else { o };
                     if i + 1 < end && matches!(coverage[o2], BlockCoverage::Full) {
-                        transpose_fold_c_banks_2src(
+                        transpose_fold_c_banks(
                             c_packed,
                             o * 1024,
-                            o2 * 1024,
                             eq[o],
-                            eq[o2],
+                            Some((o2 * 1024, eq[o2])),
                             &mut bank0,
                             &mut bank1,
                         );
@@ -1099,19 +1045,19 @@ pub fn round1_straight_line_program_packed_banks_fused_padded(
                         i += 2;
                         continue;
                     }
-                    single(
-                        a_packed,
-                        b_packed,
-                        c_packed,
-                        o * 1024,
-                        eq[o],
-                        &mut af,
-                        &mut bf,
-                        &mut pab,
-                        &mut res,
-                        &mut bank0,
-                        &mut bank1,
-                    );
+                    transpose_fold_c_banks(c_packed, o * 1024, eq[o], None, &mut bank0, &mut bank1);
+                    unsafe {
+                        process_block_fused(
+                            a_packed,
+                            b_packed,
+                            o * 1024,
+                            eq[o],
+                            &mut pab,
+                            &mut af,
+                            &mut bf,
+                            &mut res,
+                        );
+                    }
                     i += 1;
                 }
                 BlockCoverage::Partial(ranges) => {
@@ -1121,10 +1067,12 @@ pub fn round1_straight_line_program_packed_banks_fused_padded(
                     crate::zerocheck::cleanse_block(a_packed, o * 1024, ranges, &mut a_buf);
                     crate::zerocheck::cleanse_block(b_packed, o * 1024, ranges, &mut b_buf);
                     crate::zerocheck::cleanse_block(c_packed, o * 1024, ranges, &mut c_buf);
-                    single(
-                        &a_buf, &b_buf, &c_buf, 0, eq[o], &mut af, &mut bf, &mut pab, &mut res,
-                        &mut bank0, &mut bank1,
-                    );
+                    transpose_fold_c_banks(&c_buf, 0, eq[o], None, &mut bank0, &mut bank1);
+                    unsafe {
+                        process_block_fused(
+                            &a_buf, &b_buf, 0, eq[o], &mut pab, &mut af, &mut bf, &mut res,
+                        );
+                    }
                     i += 1;
                 }
                 BlockCoverage::Dead => unreachable!("the live list has no dead entry"),
