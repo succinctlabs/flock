@@ -8,6 +8,7 @@ description = "Apple-silicon-optimized end-to-end prover for Flock (R1CS over GF
 
 [features]
 # Forwarded to flock-core. See that crate's manifest for semantics.
+ag-pair-1601 = ["flock-core/ag-pair-1601"]
 hash-count = ["flock-core/hash-count"]
 mul-count = ["flock-core/mul-count"]
 unsound-challenger = [

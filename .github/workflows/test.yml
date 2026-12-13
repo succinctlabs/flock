@@ -96,6 +96,35 @@ jobs:
       - name: cargo check
         run: cargo check --workspace --all-targets
 
+      - name: Check AG skip encoder selection
+        if: matrix.arch == 'arm64'
+        shell: bash
+        run: |
+          # The encoders have identical outputs. Inspect the library's inputs
+          # without cfg(test), since tests also read generated sources as data.
+          check_encoder() {
+            local expected=$1 deps actual features from_prover=slp_derived.rs
+            shift
+            # Check the public feature through normal dependencies only.
+            features=$(cargo tree --locked -p flock-prover -e normal "$@" -i flock-core --depth 0 --prefix none --format '{f}')
+            if [[ ",$features," == *,ag-pair-1601,* ]]; then
+              from_prover=slp_pair.rs
+            fi
+            if [[ "$from_prover" != "$expected" ]]; then
+              echo "Expected $expected via flock-prover, resolved $from_prover" >&2
+              exit 1
+            fi
+            deps=$(mktemp)
+            cargo rustc --locked --profile check -p flock-core --lib "$@" -- --emit="dep-info=$deps"
+            actual=$(grep -oE 'genus95_curve_code/slp_[a-z0-9_]+\.rs' "$deps" | sort -u)
+            if [[ "$actual" != "genus95_curve_code/$expected" ]]; then
+              echo "Expected $expected, found $actual" >&2
+              exit 1
+            fi
+          }
+          check_encoder slp_derived.rs
+          check_encoder slp_pair.rs --features ag-pair-1601
+
       - name: cargo test
         run: cargo test --release --workspace
 

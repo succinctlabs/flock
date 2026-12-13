@@ -1,0 +1,3 @@
+# The regeneration test compares these sources byte for byte.
+crates/flock-core/src/genus95_curve_code/slp_derived.rs text eol=lf
+crates/flock-core/src/genus95_curve_code/slp_pair.rs text eol=lf
