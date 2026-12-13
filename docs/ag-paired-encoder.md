@@ -307,3 +307,37 @@ Hence $t$ is regular there with value one, and there are no other poles.
 Division by $t$ carries $\mathcal L(D)$ to the effective representative and preserves invariance because $\sigma$ fixes $x,y$.
 
 </details>
+
+## What the factorization saves
+
+Flock already uses Paar's greedy algorithm to generate `slp_derived.rs`.
+The paired generator calls the same pass on $H$ and then on the representatives and differences together.
+Keeping the correction inside that joint pass lets Paar share partial sums across both kinds of outputs.
+Both generators read `R_ROWS[64..]` and emit the 158 output rows followed by two zeros.
+At each step the pass selects the wire pair that occurs together in the most rows.
+It breaks ties by the lexicographic order of local wire numbers.
+When no pair occurs twice, each row combines its remaining wires in increasing order from left to right.
+
+| One operand | Input XORs | Sums $Hu$ | Joint synthesis | Recovery | Total XORs | Depth |
+|---|---:|---:|---:|---:|---:|---:|
+| Original coordinates | 0 | 0 | 1,805 | 0 | 1,805 | 13 |
+| Both pairings | 32 | 0 | 1,539 | 79 | 1,650 | 14 |
+| Both pairings with $Hu$ | 32 | 34 | 1,456 | 79 | 1,601 | 14 |
+
+The last two circuits use the same input coordinates, representatives and reconstruction.
+The last circuit computes $Hu$ once. It clears the low 32 bits of each difference mask and selects the shared sums with bits 64 through 67.
+It keeps the 32 correction bits and all representative masks.
+Joint synthesis uses 83 fewer XORs. Computing $Hu$ costs 34 XORs.
+That leaves **49 fewer XORs** for this basis and synthesis rule.
+Both pairings together account for the other 155.
+Depth counts binary XORs on the longest path.
+These counts depend on the basis and the synthesis rule. Execution time also depends on the compiled code and the workload.
+
+For each paired design the generator checks all 64 basis inputs in parallel by propagating wire masks through the gates.
+The results must equal the 158 rows of $M$ in order followed by two zeros.
+Linearity extends this check to every input.
+Run the generator with the default features to write `slp_pair.rs`. To emit the pairing control instead, set `AG_PAIR_CONTROL` to a new file path.
+
+```sh
+cargo test --locked --release -p flock-core --lib _generate_straight_line_program_paired -- --ignored --nocapture
+```

@@ -41,6 +41,8 @@ pub use crate::genus95_curve_code::{
 mod artin_schreier;
 mod base_evaluator;
 mod constants;
+#[cfg(test)]
+mod encoder_gen;
 mod evaluator;
 mod field;
 mod messages;
