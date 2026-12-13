@@ -242,9 +242,16 @@ fn _generate_straight_line_program_paired() {
     }
 }
 #[test]
-fn original_encoder_matches_source() {
+fn generated_encoders_match_source() {
     assert!(
         derived_program() == include_str!("slp_derived.rs"),
         "stale slp_derived.rs"
     );
+    // Read at test time so the ignored generator can also recreate a missing file.
+    let paired = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/genus95_curve_code/slp_pair.rs"
+    ))
+    .expect("regenerate slp_pair.rs with _generate_straight_line_program_paired");
+    assert!(paired_program(true) == paired, "stale slp_pair.rs");
 }

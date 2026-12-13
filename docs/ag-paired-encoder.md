@@ -341,3 +341,15 @@ Run the generator with the default features to write `slp_pair.rs`. To emit the 
 ```sh
 cargo test --locked --release -p flock-core --lib _generate_straight_line_program_paired -- --ignored --nocapture
 ```
+
+## Selecting the circuit
+
+The `ag-pair-1601` feature selects `slp_pair.rs` in place of `slp_derived.rs`
+at compile time on AArch64. Both implement the same function on 128 messages per call.
+The default build still uses the original circuit. Other targets do not compile this NEON kernel.
+The generated code has no runtime permutation, matrix lookup or feature check.
+The two padding slots are zero just after encoding. The local product can write
+nonzero values there, so only its first 158 output slots enter the message.
+
+Run `cargo test --locked -p flock-core --lib generated_encoders_match_source`
+on any host to compare both generated programs with the checked-in files.

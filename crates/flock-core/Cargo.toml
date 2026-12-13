@@ -7,6 +7,9 @@ authors.workspace = true
 description = "Protocol library and verifier for the Flock R1CS-over-GF(2) PIOP."
 
 [features]
+# Select the paired AG skip encoder in the AArch64 round-one kernel.
+ag-pair-1601 = []
+
 # Count hash invocations (Merkle leaf/pair compressions, FS transcript
 # absorption and squeezes, PoW evaluations) via global relaxed atomics. Counts
 # whichever hash each component is configured with. See `flock_hash::HashKind`. Off

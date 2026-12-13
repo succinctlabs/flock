@@ -1,17 +1,10 @@
-//! Production round-1 AG-code univariate round message kernel — eq-folded encode·product·fold, fused
-//! AB+C in a single pass over the witness.
+//! AArch64 round-one kernel for AG skip. Encode the two operands, compute
+//! their local products and fold them with the equality weights.
 //!
-//! Lifted verbatim from `benches/urm_bitslice.rs` (auto-generated genus-95
-//! by-point encode `M` (160×64) + Hasse/Leibniz product + GHASH fold), which is
-//! cross-checked byte-identical to a scalar reference. `aarch64`/NEON only (the
-//! production target); the packed-witness input path, the eq-from-`r` derivation,
-//! the 160→222 layout bridge, the `product_code_message` cross-check, and Metal
-//! land in later M1/M3 steps.
-//!
-//! Output is the 160 by-point FRESH product-code coordinates
-//! (D¹·64 | D²·64 | D³·32, two garbage rows at the D³ points 28/31). The 64
-//! systematic "value" coordinates are the raw witness product; the verifier
-//! reconstructs them from the zerocheck identity, so they are not emitted here.
+//! The encoder emits 64 first-order, 64 second-order and 30 third-order
+//! coefficients, followed by two zeros. The product uses the same layout,
+//! but its last two slots are unused and may be nonzero. The verifier
+//! reconstructs the 64 systematic coordinates from the zerocheck identity.
 
 use std::{
     arch::aarch64::{
@@ -311,19 +304,8 @@ unsafe fn product_fold_bs(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Production path: encode against `M` derived from the M2 evaluator's own
-// extension, so the kernel emits coordinates in the evaluator's basis (identity
-// bridge to `product_code_message`). The legacy bench SLP (`M_MASK` /
-// `encode_slp`, a *different coordinate labeling* of the same code) was deleted
-// in the bloat sweep; `m_derived_from_evaluator_is_identity_bridge` pins the
-// bridge.
-// ---------------------------------------------------------------------------
-
-/// The by-point fresh encode `M` (160×64) for the genus-95 product code, derived
-/// once from the M2 evaluator's extension. Fresh slot `s` (0..158) == evaluator
-/// product coord `64 + s` (order1|order2|order3); slots 158,159 are D³ garbage
-/// (only 30 D³ points exist). Built lazily from `extended_base_product_message`.
+/// Reference encoder matrix in the evaluator's coordinate order. Rows `0..158`
+/// are product coordinates `64..222`. The last two rows are zero padding.
 fn derived_m() -> &'static [u64; 160] {
     static M: OnceLock<[u64; 160]> = OnceLock::new();
     M.get_or_init(|| {
@@ -413,7 +395,7 @@ pub fn blocks_from_packed(packed: &[u8]) -> Vec<[uint8x16_t; 64]> {
 }
 
 /// Raw fused AB+C round-1 over pre-bitsliced blocks: returns the AB product
-/// fresh coords (160, D-scaled; slots 158/159 garbage) and the folded C message
+/// fresh coords (160, D-scaled; last two slots unused) and the folded C message
 /// `wbar` (64, D-scaled) WITHOUT encoding C. The AG-skip protocol sends `wbar`
 /// (the c message) directly, not its codeword, so the prover wants it raw.
 pub fn round1_raw(
@@ -460,13 +442,6 @@ pub fn round1_raw_packed(
     assert_eq!(eq.len(), n, "one eq weight per block");
     round1_raw(&ap, &bp, &cp, eq, n)
 }
-
-// ---------------------------------------------------------------------------
-// Fast derived-`M` encode: four-Russians LUT (row-major) + in-register product.
-// This replaces `encode_direct` on the production path (~10× faster). The LUT is
-// built from `derived_m`, so the kernel stays in the evaluator's basis (identity
-// bridge). Same four-Russians blocking the M2 evaluator already uses.
-// ---------------------------------------------------------------------------
 
 /// Round-1 via the Paar straight-line encode (`super::slp_derived`): bit-slice
 /// a/b/c, run the SLP on planes, product, fold. No *output* transpose (the SLP
