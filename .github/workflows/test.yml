@@ -99,6 +99,10 @@ jobs:
       - name: cargo test
         run: cargo test --release --workspace
 
+      - name: Test the paired AG skip encoder
+        if: matrix.arch == 'arm64'
+        run: cargo test --locked --release -p flock-core --features ag-pair-1601 --lib -- genus95_curve_code:: zerocheck::ag_skip::
+
       # The two #[ignore] tape-region pin tests — the byte-format gate for
       # the tower tape walkers (tower::chain / tower::node). Both arch legs
       # run them: off aarch64 the leaf/outer zerocheck dispatch takes the RS

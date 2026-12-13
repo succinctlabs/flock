@@ -1142,9 +1142,7 @@ mod tests {
 
     use crate::{
         genus95_curve_code::{
-            BaseMessage,
-            product::extended_base_product_message,
-            product_code_message,
+            BaseMessage, product_code_message,
             round1::{
                 F128, derived_m, round1_raw_packed, round1_straight_line_program_packed,
                 round1_straight_line_program_packed_banks,
@@ -1154,27 +1152,10 @@ mod tests {
         test_rng::Rng,
     };
 
-    /// Derive the by-point fresh encode `M` from the M2 evaluator's OWN extension
-    /// (`extended_base_product_message`), so the kernel speaks the evaluator's
-    /// coordinate convention by construction. Slot `s` (0..158) maps to evaluator
-    /// product coord `64 + s` (order1|order2|order3); slots 158,159 are D³ garbage
-    /// (only 30 D³ points exist). The per-row product through this `M` must then
-    /// equal `product_code_message` *with the identity bridge* — proving the
-    /// legacy bench `M_MASK` (since deleted) and the evaluator were the same code
-    /// in a different coordinate labeling, and that deriving `M` from the
-    /// evaluator reconciles them.
+    /// Compare products in the evaluator's order without relabeling coordinates.
     #[test]
     fn m_derived_from_evaluator_is_identity_bridge() {
-        let mut m_eval = [0u64; 160];
-        for j in 0..64 {
-            let ext = extended_base_product_message(BaseMessage(1u64 << j));
-            for s in 0..158 {
-                if ext.get_bit(64 + s) {
-                    m_eval[s] |= 1u64 << j;
-                }
-            }
-        }
-
+        let m_eval = derived_m();
         let mut rng = Rng(0xD00D_F00D_0000_0001);
         for _ in 0..4096 {
             let a = rng.next_u64();
@@ -1207,8 +1188,48 @@ mod tests {
         }
     }
 
-    /// The Paar SLP path equals the trusted `encode_direct` path — validates the
-    /// generated `slp_derived::encode_straight_line_program_derived` against the derived `M`.
+    /// Check both halves of every encoded plane and all 64 × 64 basis products.
+    #[test]
+    fn encoded_products_match_every_basis_pair() {
+        use super::{
+            encode_straight_line_program_derived as encode, product_bs, vdupq_n_u8, vdupq_n_u64,
+            vgetq_lane_u64, vreinterpretq_u8_u64, vreinterpretq_u64_u8,
+        };
+
+        // For each left input, bit j holds the product with the jth right input.
+        // SAFETY: The kernel receives full arrays of NEON vectors on AArch64.
+        unsafe {
+            let right = std::array::from_fn(|j| vreinterpretq_u8_u64(vdupq_n_u64(1u64 << j)));
+            let mut right_jets = [vdupq_n_u8(0x55); 160];
+            encode(&right, &mut right_jets);
+            for (k, &mask) in derived_m().iter().enumerate() {
+                let row = vreinterpretq_u64_u8(right_jets[k]);
+                assert_eq!(vgetq_lane_u64::<0>(row), mask, "low half of row {k}");
+                assert_eq!(vgetq_lane_u64::<1>(row), mask, "high half of row {k}");
+            }
+            for i in 0..64 {
+                let mut left = [vdupq_n_u8(0); 64];
+                left[i] = vdupq_n_u8(0xff);
+                let mut left_jets = [vdupq_n_u8(0); 160];
+                let mut products = [vdupq_n_u8(0); 160];
+                encode(&left, &mut left_jets);
+                product_bs(&left_jets, &right_jets, &left, &right, &mut products);
+                let bits = products.map(|plane| vgetq_lane_u64::<0>(vreinterpretq_u64_u8(plane)));
+                for j in 0..64 {
+                    let expected = product_code_message(BaseMessage(1 << i), BaseMessage(1 << j));
+                    for (k, word) in bits[..158].iter().enumerate() {
+                        assert_eq!(
+                            (word >> j) & 1 != 0,
+                            expected.get_bit(k + 64),
+                            "{i},{j},{k}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compare the full packed kernel with the raw reference, including odd block counts.
     #[test]
     fn round1_straight_line_program_matches_raw() {
         let mut rng = Rng(0x9ABC_DEF0);

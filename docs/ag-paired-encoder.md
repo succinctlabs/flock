@@ -353,3 +353,26 @@ nonzero values there, so only its first 158 output slots enter the message.
 
 Run `cargo test --locked -p flock-core --lib generated_encoders_match_source`
 on any host to compare both generated programs with the checked-in files.
+
+### Native checks on AArch64
+
+Run the encoder and AG skip tests with each circuit.
+The basis test packs the 64 unit vectors in both halves of a SIMD plane.
+It checks all 160 encoded rows against `derived_m()` and compares the 158
+local product coefficients with `product_code_message` for all 4,096 basis pairs.
+
+```sh
+cargo test --locked --release -p flock-core --lib -- genus95_curve_code:: zerocheck::ag_skip::
+cargo test --locked --release -p flock-core --features ag-pair-1601 --lib -- genus95_curve_code:: zerocheck::ag_skip::
+```
+
+### Comparing the two builds
+
+The existing `ag_breakdown` benchmark includes a padded round-one kernel
+with 92 of 128 columns live. Run both builds on the same AArch64 host.
+This metric includes the product and fold. It does not isolate encoder time.
+
+```sh
+RAYON_NUM_THREADS=10 cargo bench --locked -p flock-prover --bench ag_breakdown -- 30 5
+RAYON_NUM_THREADS=10 cargo bench --locked -p flock-prover --bench ag_breakdown --features flock-core/ag-pair-1601 -- 30 5
+```
