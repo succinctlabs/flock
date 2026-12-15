@@ -442,3 +442,24 @@ Run both builds on the same AArch64 host.
 RAYON_NUM_THREADS=10 cargo bench --locked -p flock-prover --bench ag_breakdown -- 30 5
 RAYON_NUM_THREADS=10 cargo bench --locked -p flock-prover --bench ag_breakdown --features ag-pair-1601 -- 30 5
 ```
+
+To measure the same phase inside a verified Fast proof, run the BLAKE3 benchmark.
+The `[ag-zc-timing]` line includes the round-one message, C opening and coverage counts.
+The full prove call also includes witness generation, commitment, later rounds and opening.
+The benchmark verifies a separate proof on the warm-up input and prints its digest.
+
+```sh
+export RAYON_NUM_THREADS=2 BLAKE3_ZC=ag BLAKE3_LOG2S=16 BLAKE3_RUNS=3
+FLOCK_ZC_TIMING=1 cargo bench --locked -p flock-prover --bench blake3_proof
+FLOCK_ZC_TIMING=1 cargo bench --locked -p flock-prover --bench blake3_proof --features ag-pair-1601
+```
+
+Check that the proof digests agree. For end-to-end comparisons, turn off phase logging,
+alternate the build order and compare the same input in each pair. Keep the individual
+times instead of comparing the two best runs. Record the CPU, thread count, compiler
+flags and any changes to memory preallocation.
+
+The default stays at 1,805 gates. The paired program trades fewer source XORs for one
+extra level of dependencies. Register pressure and instruction scheduling vary by target.
+Before switching a workload, check that its padded round improves and that full proofs
+stay within the acceptable slowdown for that workload, including small batches.
