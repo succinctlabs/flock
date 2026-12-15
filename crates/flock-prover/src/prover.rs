@@ -50,6 +50,11 @@ use flock_core::{
     union::{SlotWitness, SlotWitnessDest, UnionInstance, WitnessBufMode},
     zerocheck,
 };
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use flock_core::{
+    proof::{BooleanPiopProofAg, R1csProofMergedLigeritoAg},
+    zerocheck::ag_skip::{AgProof, prove_capture_s_hat_v_c_with_grinding},
+};
 use flock_field::F128;
 use flock_transcript::challenger::Challenger;
 use lincheck::{
@@ -68,11 +73,9 @@ use rayon::{
 use zerocheck::{PaddingSpec, ZerocheckProof, prove_packed_padded_capture_s_hat_v_c_with_grinding};
 #[cfg(target_arch = "aarch64")]
 use {
-    flock_core::proof::BooleanPiopProofAg, flock_core::proof::R1csProofCircuitMergedAg,
-    flock_core::proof::R1csProofLigeritoAg, flock_core::proof::R1csProofMergedLigeritoAg,
-    flock_core::zerocheck::ag_skip::AgProof, lincheck::prove_padded_capture_z_vec,
-    zerocheck::ag_skip::K_SKIP, zerocheck::ag_skip::prove_capture_s_hat_v_c,
-    zerocheck::ag_skip::prove_capture_s_hat_v_c_with_grinding,
+    flock_core::proof::{R1csProofCircuitMergedAg, R1csProofLigeritoAg},
+    lincheck::prove_padded_capture_z_vec,
+    zerocheck::ag_skip::{K_SKIP, prove_capture_s_hat_v_c},
 };
 
 /// Construct a multilinear `x_outer_full` of length `m − k_skip` from a
@@ -664,10 +667,9 @@ pub fn prove_fast_ligerito_union<Ch: Challenger>(
 enum BooleanZcKind {
     /// RS additive-NTT univariate skip (the default).
     Rs,
-    /// Genus-95 AG multiplication-code skip. aarch64-only (NEON SLP
-    /// kernel); run-list read-exact like the RS flavor — see the padding
-    /// contract on `flock_core::proof::BooleanPiopProofAg`.
-    #[cfg(target_arch = "aarch64")]
+    /// The AG skip respects the same padding contract as the RS skip.
+    /// See [`flock_core::proof::BooleanPiopProofAg`].
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     Ag,
 }
 
@@ -678,7 +680,7 @@ enum BooleanZcKind {
 /// opening; only the boolean zerocheck's round 1 differs. The element class
 /// may be present (its PIOP is flavor-independent). Run-list read-exact —
 /// the padding contract on [`flock_core::proof::BooleanPiopProofAg`] is
-/// the owning statement. aarch64-only (the AG round-1 kernel is NEON).
+/// the owning statement. aarch64-only (not yet enabled on x86-64).
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
 pub fn prove_fast_ligerito_union_circuit_ag<Ch: Challenger>(
@@ -746,7 +748,7 @@ pub fn prove_fast_ligerito_union_circuit_ag<Ch: Challenger>(
 /// closure's assembly step.
 enum UnionZcProof {
     Rs(ZerocheckProof),
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     Ag(AgProof),
 }
 
@@ -754,7 +756,7 @@ enum UnionZcProof {
 /// prove-side counterpart of the verifier's `BooleanPiopRef`.
 enum UnionBooleanProof {
     Rs(BooleanPiopProof),
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     Ag(BooleanPiopProofAg),
 }
 
@@ -762,7 +764,7 @@ impl UnionBooleanProof {
     fn expect_rs(self) -> BooleanPiopProof {
         match self {
             UnionBooleanProof::Rs(p) => p,
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             UnionBooleanProof::Ag(_) => {
                 unreachable!("an RS-flavor entry received an AG boolean proof")
             }
@@ -770,16 +772,12 @@ impl UnionBooleanProof {
     }
 }
 
-/// [`prove_fast_ligerito_union`] with the **AG-skip** boolean zerocheck —
-/// verify with [`flock_core::verifier::verify_ligerito_union_ag`]. Same
-/// transport, lincheck, and merged opening; only the zerocheck's round 1
-/// differs (the genus-95 AG multiplication code replaces the RS
-/// additive-NTT skip, and the claim points ride [`SkipPoint::Ag`]).
-///
-/// aarch64-only (the AG round-1 kernel is NEON SLP). Run-list read-exact —
-/// the padding contract on [`flock_core::proof::BooleanPiopProofAg`] is
-/// the owning statement; dirty pooled padding is legal for both flavors.
-#[cfg(target_arch = "aarch64")]
+/// Prove a boolean union with the AG zerocheck on aarch64 or x86-64.
+/// The lincheck and merged opening use [`SkipPoint::Ag`] for the claims.
+/// Both flavors accept dirty padding under the contract in
+/// [`flock_core::proof::BooleanPiopProofAg`].
+/// Verify with [`flock_core::verifier::verify_ligerito_union_ag`].
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub fn prove_fast_ligerito_union_ag<Ch: Challenger>(
     union: &UnionInstance<'_>,
     pcs_params: &PcsParams,
@@ -1125,7 +1123,7 @@ fn prove_union_with_binding_zerocheck<Ch: Challenger>(
                             sv,
                         )
                     }
-                    #[cfg(target_arch = "aarch64")]
+                    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
                     BooleanZcKind::Ag => {
                         // Run-list-gated like the RS twin: round 1 and the
                         // fold skip Dead code blocks and cleanse Partial
@@ -1230,7 +1228,7 @@ fn prove_union_with_binding_zerocheck<Ch: Challenger>(
                     zerocheck,
                     lincheck: lc_proof,
                 }),
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
                 UnionZcProof::Ag(ag) => UnionBooleanProof::Ag(BooleanPiopProofAg {
                     ag,
                     lincheck: lc_proof,
@@ -1559,7 +1557,7 @@ fn element_packed_direct_claims(claims: &Claims) -> Vec<PackedDirectClaim> {
 /// the genus-95 AG multiplication code. The `(ab, c)` claims carry AG
 /// base-code skip weights (`SkipPoint::Ag`) instead of φ₈ (`SkipPoint::Phi8`);
 /// the c-claim point is `(skip = r₁, rest = friendly ‖ outer)`. aarch64-only
-/// (the AG round-1 kernel is NEON).
+/// (not yet enabled on x86-64).
 #[cfg(target_arch = "aarch64")]
 pub fn prove_ligerito_ag<Ch: Challenger>(
     r1cs: &BlockR1cs,
@@ -1603,7 +1601,7 @@ pub fn prove_ligerito_ag<Ch: Challenger>(
 /// open. The zerocheck's `s_hat_v_c` capture and lincheck's `z_vec` capture
 /// feed the open exactly as in the RS path; claim points are built through the
 /// layout-aware [`BlockR1cs`] constructors, so both witness layouts work.
-/// aarch64-only (the AG round-1 kernel is NEON).
+/// aarch64-only (not yet enabled on x86-64).
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
 pub fn prove_fast_ligerito_ag_from_witness<Ch: Challenger>(

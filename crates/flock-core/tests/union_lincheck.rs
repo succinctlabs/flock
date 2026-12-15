@@ -1356,7 +1356,7 @@ fn gate_slot(nu: usize, n: usize, seed: u64) -> (TableType, Vec<bool>) {
 #[derive(Clone, Copy, Debug)]
 enum Route {
     Rs,
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     Ag,
 }
 
@@ -1364,7 +1364,7 @@ enum Route {
 fn routes() -> Vec<Route> {
     vec![
         Route::Rs,
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         Route::Ag,
     ]
 }
@@ -1448,7 +1448,7 @@ fn zerocheck_then_lincheck_with(
             };
             (x_ab, Box::new(verify))
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         Route::Ag => {
             use zerocheck::{ZerocheckGrinding, ag_skip};
             let (zc_proof, zc_claim, _) = ag_skip::prove_capture_s_hat_v_c_with_grinding(

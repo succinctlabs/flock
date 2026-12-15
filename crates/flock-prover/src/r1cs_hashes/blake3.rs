@@ -120,8 +120,7 @@ use verifier::{
 };
 #[cfg(target_arch = "aarch64")]
 use {
-    crate::prover::prove_fast_ligerito_ag_from_witness,
-    crate::prover::prove_fast_ligerito_union_ag, flock_core::pcs::prefault_codeword_during,
+    crate::prover::prove_fast_ligerito_ag_from_witness, flock_core::pcs::prefault_codeword_during,
 };
 
 // ---------------------------------------------------------------------------
@@ -1744,11 +1743,10 @@ impl Blake3Setup {
         )
     }
 
-    /// [`Self::prove_fast`] with the **AG-skip** boolean zerocheck — the SAME
-    /// single-slot union commit, lincheck, and merged opening; only round 1
-    /// of the zerocheck differs. aarch64-only (NEON round-1 kernel). Verify
-    /// with [`Self::verify_union_ag`].
-    #[cfg(target_arch = "aarch64")]
+    /// Prove with the AG zerocheck on aarch64 or x86-64. This uses the same
+    /// union commitment, lincheck and merged opening as [`Self::prove_fast`].
+    /// Verify with [`Self::verify_union_ag`].
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub fn prove_fast_union_ag<Ch: Challenger>(
         &self,
         blocks: &[Compression],
@@ -1768,7 +1766,12 @@ impl Blake3Setup {
             move |dst| generate_witness_batch_major_partial_into(blocks, nu, dst),
             self.r1cs.csc_lincheck_circuit(),
         );
-        prove_fast_ligerito_union_ag(&union, &self.pcs_params, vec![slot], challenger)
+        crate::prover::prove_fast_ligerito_union_ag(
+            &union,
+            &self.pcs_params,
+            vec![slot],
+            challenger,
+        )
     }
 
     /// Verify a [`Self::prove_fast_union_ag`] proof. (Unlike the prove side,
@@ -1812,8 +1815,8 @@ impl Blake3Setup {
     /// on the genus-95 AG multiplication code instead of the RS additive-NTT
     /// skip; everything else (witness gen, commit, lincheck, ring-switch open)
     /// is shared. Witness generation dispatches on the r1cs's witness layout,
-    /// so both row-major and batch-major setups work. aarch64-only (NEON
-    /// round-1 kernel).
+    /// so both row-major and batch-major setups work. aarch64-only (not yet
+    /// enabled on x86-64).
     #[cfg(target_arch = "aarch64")]
     pub fn prove_fast_ag<Ch: Challenger>(
         &self,
@@ -2374,7 +2377,7 @@ mod tests {
     use flock_hash::blake3_compress;
     use flock_transcript::challenger::FsChallenger;
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     use crate::r1cs_hashes::blake3::generate_witness_batch_major_partial_into;
     use crate::{
         prover::{UnionSlotProverInput, prove_fast_ligerito_union},
@@ -2665,7 +2668,7 @@ mod tests {
     ///
     /// `z` is deliberately not poisoned: its padding IS committed (under
     /// identity compaction `q` aliases it), so it must stay honestly zero.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn dead_padding_regions_are_never_read() {
         use flock_core::challenger::FsChallenger;
@@ -2766,7 +2769,7 @@ mod tests {
     /// transport (dense stack + integer lanes, union lincheck, merged
     /// opening on `SkipPoint::Ag` claim points), under the profile's full
     /// grinding schedule.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     #[ignore] // Heavy — run with `cargo test prove_fast_union_ag_roundtrip -- --ignored`
     fn prove_fast_union_ag_roundtrip() {
@@ -2850,7 +2853,7 @@ mod tests {
     /// returned DIRTY, and byte-identical proofs pin the arms'
     /// read-exactness in situ (the kernel-level legs live in
     /// `ag_skip::padded_arms_match_dense_and_ignore_dirty_padding`).
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     #[ignore] // Heavy — run with `-- --ignored`.
     fn prove_fast_union_ag_partial_utilization_roundtrip() {
@@ -2889,7 +2892,7 @@ mod tests {
     }
 
     /// The IO words: inputs, or inputs and outputs, ascending.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     fn io_words(outputs: bool) -> Vec<usize> {
         let mut words: Vec<usize> = io_schema()
             .iter()
@@ -2907,7 +2910,7 @@ mod tests {
     /// the rows. At full height a partial slot commits dummy rows, so it
     /// keeps its words ([`UnionInstance::zeroed_word_cols`]); a full one
     /// drops them.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn zeroed_words_roundtrip() {
         for (n, linear, full_height, drops) in [

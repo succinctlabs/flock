@@ -26,7 +26,7 @@ use rayon::prelude::{
     ParallelSliceMut,
 };
 use serde::{Deserialize, Serialize};
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use {
     crate::genus95_curve_code::round1::round1_straight_line_program_packed,
     crate::genus95_curve_code::round1::round1_straight_line_program_packed_banks_fused,
@@ -161,7 +161,7 @@ pub struct Round1Message {
 /// Prover round 1: run the kernel on the packed witness, rescale by `D⁻¹`, and
 /// split into the canonical `(P^{ab}` fresh, `w̄)`. `eq` holds one outer weight
 /// per 1024-byte block.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub fn prove_round1(
     a_packed: &[u8],
     b_packed: &[u8],
@@ -1310,7 +1310,7 @@ pub fn grinding_nonce_count(grinding: ZerocheckGrinding, m: usize) -> usize {
 
 /// Prove `a(y)·b(y) = c(y)` for all `y ∈ {0,1}^m` via the AG-skip zerocheck.
 /// `a/b/c_packed` are LSB-first bit-packed (length `2^m/8`); requires `m ≥ 13`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub fn prove<C: Challenger>(
     a_packed: &[u8],
     b_packed: &[u8],
@@ -1355,7 +1355,7 @@ pub fn prove<C: Challenger>(
 /// `s_hat_v_c[skip + b·64]` for `skip ∈ [0,64)`, `b ∈ {0,1}` the 7th packing
 /// bit, with the friendly-bit-0 `eq` factor stripped (re-applied by
 /// `build_claim_weights_from_skip` via `eq(x_outer[0])`).
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub fn prove_capture_s_hat_v_c<C: Challenger>(
     a_packed: &[u8],
     b_packed: &[u8],
@@ -1403,7 +1403,7 @@ pub fn prove_capture_s_hat_v_c<C: Challenger>(
 /// statement on [`crate::proof::BooleanPiopProofAg`]. Round 1 and the fold
 /// consult the `padding` spec's block coverage; declared-dead bits are
 /// never read, whatever the pooled buffers hold.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub fn prove_capture_s_hat_v_c_with_grinding<C: Challenger>(
     a_packed: &[u8],
     b_packed: &[u8],
@@ -1479,7 +1479,7 @@ pub fn prove_capture_s_hat_v_c_with_grinding<C: Challenger>(
 /// Round 1 via the two-bank kernel: returns the canonical [`Round1Message`]
 /// (`w̄ = bank0 + bank1`, then `D⁻¹`-scaled — bit-identical to [`prove_round1`])
 /// AND the length-128 canonical `s_hat_v_c`. See [`prove_capture_s_hat_v_c`].
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn prove_round1_banks(
     a_packed: &[u8],
     b_packed: &[u8],
@@ -1498,7 +1498,7 @@ fn prove_round1_banks(
 /// was MEASURED 2-3x SLOWER than the full dense scan at the envelope's ~450
 /// per-column runs — never fan a hot kernel into per-segment par calls.
 /// Deleted with its `ROUND1_UNFUSED` toggle 2026-08-27.)
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn prove_round1_banks_padded(
     a_packed: &[u8],
     b_packed: &[u8],
@@ -1516,7 +1516,7 @@ fn prove_round1_banks_padded(
 /// capture — `s_hat_v_c[skip + b·64] = bank_b[skip] / D₁`, with `γ⁻¹` for
 /// bank 1 (the kernel's odd-i bank carries an extra `γ` from friendly bit
 /// 0 = 1). `1/D₁ = (1+γ)·κ` since `D = (1+γ)·D₁` and `κ = D⁻¹ = d_inv()`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn banks_to_message(
     (res_ab, bank0, bank1): ([F128; 160], [F128; 64], [F128; 64]),
 ) -> (Round1Message, Vec<F128>) {
@@ -1539,7 +1539,7 @@ fn banks_to_message(
 /// Shared post-round-1 tail of [`prove`] / [`prove_capture_s_hat_v_c`]: observe
 /// the round-1 message, sample `r₁`, fold `a/b` at `r₁`, and run the multilinear
 /// sumcheck to the final evals. `msg` is consumed into the returned `AgProof`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn prove_from_round1<C: Challenger>(
     a_packed: &[u8],
     b_packed: &[u8],
@@ -2214,7 +2214,7 @@ pub fn verify_with_grinding<C: Challenger>(
 mod tests {
     use flock_hash::HashKind;
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     use crate::{
         alloc_uninit_f128_vec,
         challenger::FsChallenger,
@@ -2296,7 +2296,7 @@ mod tests {
     /// (`⟨E(r₁), [w̄|fresh]⟩` for AB, `⟨base(r₁), w̄⟩` for C), matches a direct
     /// per-column reference `Σ_o eq[o] Σ_b (γ^b/D)·[…]`. Honest witness (`c=a&b`)
     /// so systematic vanishing holds and `w̄` is the true value section.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn round1_eval_matches_direct_reference() {
         let mut rng = Sha256Rng::new([42u8; 32]);
@@ -2357,7 +2357,7 @@ mod tests {
     /// folded products, `Σ_rest eq(r_rest,rest)·â(r₁,rest)·b̂(r₁,rest)`, equals the
     /// round-1 AB claim `eval_ab_at` — i.e. the multilinear phase starts from the
     /// exact value round 1 produced.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn fold_at_round_one_consistent_with_round1_claim() {
         let mut rng = Sha256Rng::new([99u8; 32]);
@@ -2424,7 +2424,7 @@ mod tests {
 
     /// The fused `fold_and_first_round` equals doing the two folds and the round-0
     /// message separately.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn fold_and_first_round_matches_separate() {
         let mut rng = Sha256Rng::new([88u8; 32]);
@@ -2473,7 +2473,7 @@ mod tests {
     /// for every friendly round `i ∈ 1..=5`. (Same field value, so the two
     /// factorizations — per-term `eq_lo` PMULL vs friendly `γ`-Horner — agree to
     /// the bit; this is what makes the wired `prove` byte-identical.)
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn friendly_round_matches_general() {
         let mut rng = Sha256Rng::new([0x1f; 32]);
@@ -2553,7 +2553,7 @@ mod tests {
     /// verifier's running claim telescopes from the round-1 value down to
     /// `a_eval · b_eval` at the final folded point — i.e. the verifier accepts a
     /// correctly-produced proof. `m = 14` (7 inner + 1 outer rest dims).
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn full_chain_verifier_accepts() {
         let mut rng = Sha256Rng::new([123u8; 32]);
@@ -2632,7 +2632,7 @@ mod tests {
 
     /// Full Fiat–Shamir roundtrip: prove and verify with matching SHA-256
     /// challengers; the verifier accepts and reproduces the prover's claim.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn prove_verify_roundtrip() {
         let m = 20usize; // ≥ 16 so the fused (≥10-var) multilinear path is exercised
@@ -2647,7 +2647,7 @@ mod tests {
     /// derives r₁ through the BLAKE3 expander (`FsRng::Blake3`) and still
     /// roundtrips — and produces a different r₁/nonce than the SHA-256
     /// transcript (the two proofs genuinely diverge, so both arms are live).
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn prove_verify_roundtrip_blake3_fiat_shamir() {
         let m = 14usize;
@@ -2671,7 +2671,7 @@ mod tests {
     /// m = 20 gives 14 mlv rounds: entry fold1 pass, several fold2 passes, the
     /// pending-resolution demotion, and the small-round classic fallback are
     /// all exercised.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn lookahead_matches_classic() {
         let m = 20usize;
@@ -2687,7 +2687,7 @@ mod tests {
     }
 
     /// The verifier rejects a proof with a tampered round message.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn verify_rejects_mutated_proof() {
         let m = 14usize;
@@ -2704,7 +2704,7 @@ mod tests {
     /// nonces outright (`BadR1Nonce`), and any shifted in-budget nonce — either
     /// its attempt rejects, or it lands a *different* valid `r₁` and the c-eval
     /// / sumcheck consistency breaks downstream.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn verify_rejects_tampered_round_one_nonce() {
         let m = 14usize;
@@ -2746,7 +2746,7 @@ mod tests {
     /// `(ab, c)` claims reuse the existing RS open path unchanged. No extra κ
     /// factor: the `D⁻¹` carry is already baked into `w̄`, and `r_rest[0] =
     /// friendly_challenges()[0]` supplies the matching `eq` factor for bit 6.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn ag_c_claim_maps_onto_std_pack() {
         for &m in &[13usize, 14, 15] {
@@ -2801,7 +2801,7 @@ mod tests {
     /// the PCS open would otherwise recompute — and the `AgProof`/`AgClaim` are
     /// identical to plain [`prove`]'s. This pins the two-bank kernel + the
     /// `1/D₁`, `γ⁻¹` rescaling against the independent `fold_1b_rows` oracle.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn s_hat_v_c_matches_fold_1b_rows() {
         for &m in &[13usize, 14, 15, 16] {
@@ -2846,7 +2846,7 @@ mod tests {
     /// The verifier rejects a witness that violates `a·b = c`: the systematic
     /// vanishing reconstruction injects the wrong value section, so the sumcheck
     /// running claim fails to telescope to `a_eval·b_eval`.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn verify_rejects_dishonest_witness() {
         let m = 14usize;
@@ -2952,9 +2952,11 @@ mod tests {
     /// inconsistent garbage — dead `c` bits set where `a·b` is zero) yields
     /// byte-identical round-1 message, fold, `s_hat_v_c`, and full proof —
     /// the exactness `PooledDirty` requires.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn padded_arms_match_dense_and_ignore_dirty_padding() {
+        use sha2::{Digest, Sha256};
+
         let m = 16usize;
         let spec = PaddingSpec::from_runs(vec![
             PaddingRun {
@@ -3008,6 +3010,20 @@ mod tests {
         assert_eq!(dense.0, padded.0, "round-1 message");
         assert_eq!(dense.1, padded.1, "s_hat_v_c capture");
 
+        // The digest is the round-1 output of the aarch64 kernel at d5050a6.
+        // It covers the AB and C messages, then the `s_hat_v_c` capture.
+        let (message, capture) = &padded;
+        let mut hash = Sha256::new();
+        for value in message.ab_fresh.iter().chain(&message.c_msg).chain(capture) {
+            hash.update(value.lo.to_le_bytes());
+            hash.update(value.hi.to_le_bytes());
+        }
+        assert_eq!(
+            format!("{:x}", hash.finalize()),
+            "3f61ad2288151b0af29c0d15a5988cfe2dcd66e8846b1f82a3f0d36f302953fe",
+            "round-1 output differs from the aarch64 reference"
+        );
+
         // Kernel level, the fold + first message, at a decoded point.
         let seed = [3u8; 32];
         let pt = (0..u32::MAX)
@@ -3057,7 +3073,7 @@ mod tests {
     /// expand-and-resume handoff produce a proof byte-identical to the
     /// dense-honest one, under both grinding schedules, over a witness
     /// whose dead regions hold garbage.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn sparse_tail_matches_dense_at_low_utilization() {
         let m = 19usize; // 64 blocks; n_mlv = 13, so the gate holds 4 rounds
@@ -3126,7 +3142,7 @@ mod tests {
     /// Three witness shapes cover each fold and tail entry: a 72% live
     /// prefix with garbage in the dead regions (sparse fold), full coverage
     /// with one partial block (padded fold), and dense.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn all_core_hop_is_invisible() {
         let all = crate::all_core_pool().current_num_threads();
@@ -3192,7 +3208,7 @@ mod tests {
     /// Full grinding roundtrip on the fused transcript + fused-nonce tamper
     /// rejection: any change to `r1_nonce` must reject (bad PoW, bad point,
     /// or — if both criteria fluke — a different r₁ failing the c-eval bind).
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn grinding_roundtrip_rejects_fused_nonce_tampers() {
         let m = 14usize;
