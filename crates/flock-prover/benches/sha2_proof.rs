@@ -217,7 +217,7 @@ fn main() {
          Boundary wins vs sha_packed expected at N = 2^k (non-3·2^k)."
     );
 
-    // Sizes to bench. Default: 8/256 small-scale context + 4096/16384/65536. Override
+    // Start at the smallest registered Fast profile, m=22 (128 compressions). Override
     // with SHA2_LOG2S (space/comma-separated log2 compression counts, e.g. "12 14") —
     // used by benchmarks/bench_sha256.sh to sweep at the same sizes as the
     // competitors; each listed size is benched best-of-3.
@@ -232,7 +232,7 @@ fn main() {
                 (1usize << h, 3usize)
             })
             .collect(),
-        Err(_) => vec![(8usize, 2), (256, 2), (4096, 2), (16384, 2), (65536, 2)],
+        Err(_) => vec![(128usize, 2), (256, 2), (4096, 2), (16384, 2), (65536, 2)],
     };
     for &(n, n_runs) in &specs {
         bench_one(n, n_runs);

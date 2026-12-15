@@ -288,7 +288,7 @@ fn main() {
     // Sizes to bench. Override with BLAKE3_LOG2S (space/comma-separated log2
     // compression counts, e.g. "12 14") — used by benchmarks/bench_blake3.sh
     // to sweep at the same sizes as the competitors; each listed size is benched
-    // best-of-3. Default: small-scale context + the SHA-256/Keccak baseline sizes.
+    // best-of-3. The smallest registered Fast profile is m=22 (256 compressions).
     // n_blocks → m: K_LOG=14, so m = 14 + ceil_log2(max(n_blocks, 8)).
     // BLAKE3_NS takes exact compression counts instead (e.g. "201000", the
     // compressions of 1000 leanXMSS signatures).
@@ -320,7 +320,7 @@ fn main() {
                 (1usize << h, runs())
             })
             .collect(),
-        Err(_) => vec![(1usize, 3), (128, 2), (8192, 2), (32768, 2), (65536, 2)],
+        Err(_) => vec![(256usize, 2), (8192, 2), (32768, 2), (65536, 2)],
     };
     for &(n, n_runs) in &specs {
         bench_one(n, n_runs);
