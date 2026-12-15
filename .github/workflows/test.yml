@@ -99,6 +99,21 @@ jobs:
       - name: cargo test
         run: cargo test --release --workspace
 
+      # Exercise both hash front ends and a partially filled BLAKE3 batch.
+      - name: Prove and verify AG on x86-64
+        if: matrix.arch == 'x86_64-avx512'
+        run: |
+          cargo test --locked --release -p flock-prover --lib -- --ignored \
+            prove_fast_union_ag_roundtrip prove_fast_union_ag_partial_utilization_roundtrip
+
+      - name: Test AG round 1 without AVX-512
+        if: matrix.arch == 'x86_64-avx512'
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64 -C debug-assertions=on -C overflow-checks=on
+        run: |
+          cargo test --locked -p flock-core --lib -- genus95_curve_code::round1:: \
+            zerocheck::ag_skip::tests::padded_arms_match_dense_and_ignore_dirty_padding
+
       # The two #[ignore] tape-region pin tests — the byte-format gate for
       # the tower tape walkers (tower::chain / tower::node). Both arch legs
       # run them: off aarch64 the leaf/outer zerocheck dispatch takes the RS

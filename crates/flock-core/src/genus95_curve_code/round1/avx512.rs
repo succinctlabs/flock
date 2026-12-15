@@ -202,6 +202,8 @@ pub(super) fn full_blocks(
     bank0: &mut [Acc; 64],
     bank1: &mut [Acc; 64],
 ) {
+    #[cfg(test)]
+    tests::LAST_GROUP.set(Some(blocks));
     let [a, b, c] = packed.map(|bytes| bytes.as_chunks::<1024>().0);
     // SAFETY: this module is built only with the required CPU features. All
     // sources passed to the transpose are references to complete blocks.
@@ -235,5 +237,52 @@ pub(super) fn full_blocks(
             encode_straight_line_program_derived(bp, &mut bf);
             product_fold(&af, &bf, ap, bp, eq_lanes(group.map(|i| eq[i])), res);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use crate::{
+        genus95_curve_code::round1::{
+            F128, round1_straight_line_program_packed_banks as reference,
+            round1_straight_line_program_packed_banks_fused as dense,
+            round1_straight_line_program_packed_banks_fused_padded as padded,
+        },
+        test_rng::Rng,
+        zerocheck::BlockCoverage,
+    };
+
+    thread_local! {
+        pub(super) static LAST_GROUP: Cell<Option<[usize; 8]>> = const { Cell::new(None) };
+    }
+
+    #[test]
+    fn dense_and_padded_dispatch_to_avx512() {
+        // A private worker keeps both drivers and the dispatch probe on the
+        // same thread. Each input has exactly one group of eight live blocks.
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| {
+                let mut rng = Rng(0x5120_0008);
+                let [a, b, c]: [Vec<u8>; 3] =
+                    std::array::from_fn(|_| (0..9 * 1024).map(|_| rng.next_u64() as u8).collect());
+                let mut eq = rng.f128_vec(9);
+                let [x, y, z] = [&a, &b, &c].map(|bytes| &bytes[..8 * 1024]);
+                let got = dense(x, y, z, &eq[..8]);
+                assert_eq!(LAST_GROUP.take(), Some([0, 1, 2, 3, 4, 5, 6, 7]));
+                assert_eq!(got, reference(x, y, z, &eq[..8]));
+
+                let mut coverage = vec![BlockCoverage::Full; 9];
+                coverage[3] = BlockCoverage::Dead;
+                let got = padded(&a, &b, &c, &eq, &coverage);
+                assert_eq!(LAST_GROUP.take(), Some([0, 1, 2, 4, 5, 6, 7, 8]));
+                // The unfused reference visits all nine blocks.
+                eq[3] = F128::ZERO;
+                assert_eq!(got, reference(&a, &b, &c, &eq));
+            });
     }
 }

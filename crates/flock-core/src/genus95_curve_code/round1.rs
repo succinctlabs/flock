@@ -1431,12 +1431,7 @@ mod tests {
         }
     }
 
-    /// CODEGEN: Paar greedy SLP for the derived `M`, emitted to
-    /// `src/genus95_curve_code/slp_derived.rs`. Run:
-    /// `cargo test --release --lib _generate_straight_line_program_derived -- --ignored --nocapture`.
-    #[ignore]
-    #[test]
-    fn _generate_straight_line_program_derived() {
+    fn derived_program() -> String {
         let m = derived_m();
         // Rows over signals; signals 0..64 are the inputs. Paar repeatedly pulls
         // out the most-common co-occurring pair into a new signal (one XOR gate).
@@ -1529,11 +1524,28 @@ mod tests {
             }
         }
         src.push_str("    }\n}\n");
+        src
+    }
+
+    #[test]
+    fn generated_encoder_matches_source() {
+        assert!(
+            derived_program() == include_str!("slp_derived.rs").replace("\r\n", "\n"),
+            "regenerate slp_derived.rs with _generate_straight_line_program_derived"
+        );
+    }
+
+    /// CODEGEN: Paar greedy SLP for the derived `M`, emitted to
+    /// `src/genus95_curve_code/slp_derived.rs`. Run:
+    /// `cargo test --release --lib _generate_straight_line_program_derived -- --ignored --nocapture`.
+    #[ignore]
+    #[test]
+    fn _generate_straight_line_program_derived() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/src/genus95_curve_code/slp_derived.rs"
         );
-        write(path, src).expect("write slp_derived.rs");
+        write(path, derived_program()).expect("write slp_derived.rs");
         eprintln!("wrote {path}");
     }
 }
