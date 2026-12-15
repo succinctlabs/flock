@@ -1,7 +1,7 @@
 //! End-to-end proof benchmark for the **hybrid** SHA-256 encoding in
-//! `src/sha2.rs` (K_LOG=15, 1 instance per block, 95.8% fill).
-//! Uses `Sha256HybridSetup::prove_fast` — the fused (z, a, b, c, z_lincheck)
-//! generator, mirroring `sha_packed::prove_fast`.
+//! `src/r1cs_hashes/sha2.rs` (K_LOG=15, 1 instance per block).
+//! Set `SHA2_ZC=ag` or `SHA2_ZC=rs` to select the zerocheck on aarch64
+//! or x86-64. The default is AG on aarch64 and RS elsewhere.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -15,8 +15,7 @@ use std::{
 use flock_core::test_rng::Rng;
 use flock_prover::{
     challenger::FsChallenger,
-    init_perf_thread_pool,
-    proof_io::R1csProofBundleLigerito,
+    init_perf_thread_pool, proof_io,
     r1cs_hashes::sha2::{K_LOG, Sha256HybridSetup, USEFUL_BITS, min_n_blocks_log},
 };
 // Peak-heap tracker (wraps System): records the high-water mark of currently
@@ -106,15 +105,12 @@ fn bench_one(n_compressions: usize, n_runs: usize) {
         .map(|run| mk_inputs(0xC0FFEE_5A55 ^ (n_compressions as u64) ^ (run as u64)))
         .collect();
 
-    // Boolean zerocheck flavor, same convention as blake3_proof: **AG is the
-    // default wherever its NEON round-1 kernel exists**; x86 falls back to RS
-    // until the AVX-512 port (docs/ag-recursion-plan.md Phase F.1).
-    // `SHA2_ZC=rs` forces the RS arm for A/B.
+    // AG remains opt-in on x86-64.
     let zc_ag = match std::env::var("SHA2_ZC").as_deref() {
         Ok("ag") => {
             assert!(
-                cfg!(target_arch = "aarch64"),
-                "SHA2_ZC=ag requires aarch64 (the AG round-1 kernel is NEON)"
+                cfg!(any(target_arch = "aarch64", target_arch = "x86_64")),
+                "SHA2_ZC=ag requires aarch64 or x86-64"
             );
             true
         }
@@ -124,18 +120,17 @@ fn bench_one(n_compressions: usize, n_runs: usize) {
     };
     println!("  zerocheck: {}", if zc_ag { "ag" } else { "rs" });
 
-    // One prove under the selected flavor. The AG entry is the same union
-    // commit / lincheck / merged opening — only zerocheck round 1 differs.
+    // Use the same prover for warm-up and timed runs.
     macro_rules! prove {
         ($inputs:expr, $ch:expr) => {
             if zc_ag {
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
                 {
                     let (p, _, _) = setup.prove_fast_union_ag($inputs, $ch);
                     black_box(&p);
                 }
-                #[cfg(not(target_arch = "aarch64"))]
-                unreachable!("zc_ag is false off aarch64");
+                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                unreachable!("AG is unavailable on this architecture");
             } else {
                 let (p, _, _) = setup.prove_fast($inputs, $ch);
                 black_box(&p);
@@ -171,29 +166,41 @@ fn bench_one(n_compressions: usize, n_runs: usize) {
         hashes_per_sec
     );
 
-    // Peak memory (heap high-water mark over a single prove) + verify + proof size.
-    {
-        reset_peak();
-        let mut ch_p = FsChallenger::new(b"flock-bench-v0");
-        let (proof, commitment, _) = setup.prove_fast(&input_sets[0], &mut ch_p);
-        let peak = peak_mb();
-        println!("  peak memory: {:>8.2} MB", peak);
+    // Measure the same zerocheck flavor as the timed runs.
+    macro_rules! report {
+        ($prove:ident, $verify:ident, $bundle:ident) => {{
+            reset_peak();
+            let mut ch_p = FsChallenger::new(b"flock-bench-v0");
+            let (proof, commitment, _) = setup.$prove(&input_sets[0], &mut ch_p);
+            println!("  peak memory: {:>8.2} MB", peak_mb());
 
-        let mut ch_v = FsChallenger::new(b"flock-bench-v0");
-        let t = Instant::now();
-        let _ = setup
-            .verify(&commitment, &proof, &mut ch_v)
-            .expect("verify failed");
-        println!("  verify: {}", fmt_ms(t.elapsed().as_secs_f64()));
+            let mut ch_v = FsChallenger::new(b"flock-bench-v0");
+            let t = Instant::now();
+            setup
+                .$verify(&commitment, &proof, &mut ch_v)
+                .expect("verify failed");
+            println!("  verify: {}", fmt_ms(t.elapsed().as_secs_f64()));
 
-        let bundle = R1csProofBundleLigerito { commitment, proof };
-        let proof_size = bundle.to_bytes().len();
-        println!(
-            "  proof size: {} bytes ({:.2} KiB)",
-            proof_size,
-            proof_size as f64 / 1024.0
+            let bundle = proof_io::$bundle { commitment, proof };
+            let bytes = bundle.to_bytes();
+            println!("  proof digest: {}", blake3::hash(&bytes).to_hex());
+            println!(
+                "  proof size: {} bytes ({:.2} KiB)",
+                bytes.len(),
+                bytes.len() as f64 / 1024.0
+            );
+            black_box(&bundle);
+        }};
+    }
+    if zc_ag {
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        report!(
+            prove_fast_union_ag,
+            verify_union_ag,
+            R1csProofBundleLigeritoAg
         );
-        black_box(&bundle);
+    } else {
+        report!(prove_fast, verify, R1csProofBundleLigerito);
     }
 
     // Per-phase breakdown: the union prover prints one under `PCS_TRACE=1`

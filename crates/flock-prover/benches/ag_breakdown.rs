@@ -1,24 +1,21 @@
-//! Phase breakdown of the PRODUCTION AG zerocheck prove: times the production
-//! kernels individually (round-1 banks-fused, skip→mlv fold) plus the full
-//! `prove_capture_s_hat_v_c`, attributing the remainder to the mlv tail (+ r1
-//! sample/functional/c-eval overhead). Lookahead on/off shows the tail split.
+//! Time the padded AG zerocheck kernels and the full prover with grinding disabled.
+//! Subtract the fused round-1 and skip→mlv fold timings from the total to estimate
+//! the mlv tail and remaining overhead with and without lookahead.
 //!
-//!   cargo +1.95.0 bench --bench ag_breakdown -- [m] [reps]   (default 30, 5)
+//!   cargo bench --bench ag_breakdown -- [m >= 20] [reps]   (default 30, 5)
 
-// The AG round-1 kernel (and the ag_skip prover entry points this bench
-// drives) are aarch64-only; on other arches the bench is a no-op stub.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn main() {
-    eprintln!("ag_breakdown: aarch64-only bench (NEON AG round-1 kernel)");
+    eprintln!("ag_breakdown requires aarch64 or x86-64");
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn main() {
-    aarch64_only::run()
+    bench::run()
 }
 
-#[cfg(target_arch = "aarch64")]
-mod aarch64_only {
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+mod bench {
     use std::hint::black_box;
     use std::sync::atomic::Ordering;
     use std::time::Instant;
@@ -26,11 +23,11 @@ mod aarch64_only {
     use flock_prover::challenger::FsChallenger;
     use flock_prover::field::F128;
     use flock_prover::genus95_curve_code::round1::round1_straight_line_program_packed_banks_fused_padded;
-    use flock_prover::zerocheck::BlockCoverage;
     use flock_prover::zerocheck::ag_skip::{
-        LOOKAHEAD_DISABLE, N_INNER, fold_and_first_round_sparse, friendly_challenges,
-        prove_capture_s_hat_v_c,
+        K_SKIP, LOOKAHEAD_DISABLE, N_INNER, fold_and_first_round_sparse, friendly_challenges,
+        prove_capture_s_hat_v_c_with_grinding,
     };
+    use flock_prover::zerocheck::{PaddingSpec, ZerocheckGrinding};
 
     use flock_core::test_rng::Rng;
 
@@ -43,6 +40,8 @@ mod aarch64_only {
             .nth(2)
             .and_then(|s| s.parse().ok())
             .unwrap_or(5);
+        assert!(m >= 20, "92/128 live columns require m >= 20");
+        assert!(reps > 0, "expected at least one timed repetition");
         let bytes = (1usize << m) / 8;
         let mut rng = Rng(0xB0EA_D000 ^ m as u64);
         let mut a = vec![0u8; bytes];
@@ -67,19 +66,12 @@ mod aarch64_only {
             *x = 0;
         }
         let c: Vec<u8> = a.iter().zip(&b).map(|(&x, &y)| x & y).collect();
-        let coverage: Vec<BlockCoverage> = (0..n_blocks)
-            .map(|i| {
-                if i < live_blocks {
-                    BlockCoverage::Full
-                } else {
-                    BlockCoverage::Dead
-                }
-            })
-            .collect();
+        let padding = PaddingSpec::uniform(m, live_blocks << (K_SKIP + N_INNER), 1);
+        let coverage = padding.block_coverage(K_SKIP + N_INNER, n_blocks);
         let eq: Vec<F128> = (0..n_blocks).map(|_| rng.f128()).collect();
         let w: Vec<F128> = (0..64).map(|_| rng.f128()).collect();
         let mut r_rest = friendly_challenges().to_vec();
-        for _ in 0..(m - 6 - N_INNER) {
+        for _ in 0..(m - K_SKIP - N_INNER) {
             r_rest.push(rng.f128());
         }
 
@@ -112,16 +104,23 @@ mod aarch64_only {
         let t_fold = time(&mut || {
             black_box(fold_and_first_round_sparse(&a, &b, &w, &r_rest, &coverage));
         });
+        // Use the same live blocks for both the totals and the individual kernels.
+        let mut prove = || {
+            let mut ch = FsChallenger::new(b"ag-breakdown");
+            black_box(prove_capture_s_hat_v_c_with_grinding(
+                &a,
+                &b,
+                &c,
+                m,
+                &padding,
+                ZerocheckGrinding::disabled(),
+                &mut ch,
+            ));
+        };
         LOOKAHEAD_DISABLE.store(false, Ordering::Relaxed);
-        let t_total_la = time(&mut || {
-            let mut ch = FsChallenger::new(b"ag-breakdown");
-            black_box(prove_capture_s_hat_v_c(&a, &b, &c, m, &mut ch));
-        });
+        let t_total_la = time(&mut prove);
         LOOKAHEAD_DISABLE.store(true, Ordering::Relaxed);
-        let t_total_cl = time(&mut || {
-            let mut ch = FsChallenger::new(b"ag-breakdown");
-            black_box(prove_capture_s_hat_v_c(&a, &b, &c, m, &mut ch));
-        });
+        let t_total_cl = time(&mut prove);
         LOOKAHEAD_DISABLE.store(false, Ordering::Relaxed);
 
         let tail_la = t_total_la - t_r1 - t_fold;

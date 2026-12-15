@@ -3,7 +3,7 @@
 //! claims; this times the prover phases of each from the same thermal state.
 //!
 //! Phases (comparable rows):
-//!   - Round-1 univariate round message:   AG `round1_straight_line_program_packed` (Paar SLP)        vs  RS additive-NTT univariate round message.
+//!   - Round-1 univariate round message: AG dense fused banks vs RS additive NTT.
 //!   - skip→mlv fold: AG `fold_and_first_round` (fused, γ-Horner) vs RS fused fold+round2.
 //!   - r1 sample:     AG-only (rejection sample of a curve point).
 //!   - mlv tail:      AG fused `fold_and_compute_round_pair_into` vs RS fused tail
@@ -15,22 +15,18 @@
 //!
 //!   AG_E2E_MS=30,32 cargo bench --bench ag_e2e_zerocheck
 
-#[cfg(target_arch = "aarch64")]
-use aarch64_only::run;
-// The AG round-1 kernel (and the ag_skip prover entry points this bench
-// drives) are aarch64-only; on other arches the bench is a no-op stub.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn main() {
-    eprintln!("ag_e2e_zerocheck: aarch64-only bench (NEON AG round-1 kernel)");
+    eprintln!("ag_e2e_zerocheck requires aarch64 or x86-64");
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn main() {
-    run()
+    bench::run()
 }
 
-#[cfg(target_arch = "aarch64")]
-mod aarch64_only {
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+mod bench {
     use std::{env::var, hint::black_box, mem::swap, time::Instant};
 
     use flock_core::test_rng::Rng;
@@ -38,7 +34,8 @@ mod aarch64_only {
         challenger::{Challenger, FsChallenger},
         field::{F8, F128},
         genus95_curve_code::{
-            Sha256Rng, base_evaluation_functional, round1::round1_straight_line_program_packed,
+            Sha256Rng, base_evaluation_functional,
+            round1::round1_straight_line_program_packed_banks_fused,
             sample_random_evaluation_point,
         },
         init_perf_thread_pool,
@@ -338,12 +335,17 @@ mod aarch64_only {
         let r_outer = ch.sample_f128_vec(m - K_SKIP - N_INNER);
         let eq = build_eq(&r_outer);
 
-        let (t_round1, (res_ab, wbar)) = time_ms(|| {
-            round1_straight_line_program_packed(black_box(a), black_box(b), black_box(c), &eq)
+        let (t_round1, (res_ab, bank0, bank1)) = time_ms(|| {
+            round1_straight_line_program_packed_banks_fused(
+                black_box(a),
+                black_box(b),
+                black_box(c),
+                &eq,
+            )
         });
         let di = d_inv();
         let ab_fresh: Vec<F128> = (0..158).map(|s| di * res_ab[s]).collect();
-        let c_msg: Vec<F128> = (0..64).map(|i| di * wbar[i]).collect();
+        let c_msg: Vec<F128> = (0..64).map(|i| di * (bank0[i] + bank1[i])).collect();
         ch.observe_f128_slice(&ab_fresh);
         ch.observe_f128_slice(&c_msg);
 
@@ -465,9 +467,6 @@ mod aarch64_only {
                     "  (uniform excludes the Q the skip->mlv fold would have to emit — traffic-free there, but not free)"
                 );
             }
-            println!(
-                "  note: AG fold = unchecked byte-dot skip-collapse + γ² wide-shift first message (deferred reduction); round-1 SLP carries the overall win."
-            );
         }
     }
 }

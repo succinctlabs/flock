@@ -1,6 +1,7 @@
 //! End-to-end BLAKE3 compression-function proof benchmark with per-phase
-//! timing breakdown. Times the fast prover path (`Blake3Setup::prove_fast`);
-//! the slow `prove` path is exercised by unit tests in `src/blake3.rs`.
+//! timing breakdown.
+//! Set `BLAKE3_ZC=ag` or `BLAKE3_ZC=rs` to select the zerocheck on aarch64
+//! or x86-64. The default is AG on aarch64 and RS elsewhere.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -133,27 +134,13 @@ fn bench_one(n_blocks: usize, n_runs: usize) {
         Err(_) => HashKind::default(),
     };
     let fs = || FsChallenger::with_hash(b"flock-bench-v0", fs_hash);
-    // Boolean zerocheck flavor. **AG is the default wherever its round-1
-    // kernel exists** (aarch64 NEON); x86 falls back to RS until the AVX-512
-    // AG round-1 kernel lands (docs/ag-recursion-plan.md Phase F.1). Same
-    // selector convention as the tower's `leaf_zerocheck_ag()`/`outer_zerocheck_ag()`,
-    // which have defaulted to AG since Phase B/C.
-    //
-    // Measured at m=32, paired alternating, 2026-09-01: AG 862.7 best /
-    // 866.6 median vs RS 894.8 / 919.7 — **−5.8%, AG 4/4**. Both arms run
-    // the DEFAULT (sparse) tail gate: an earlier reading that sparse cost AG
-    // 3.2× was a measurement artifact, and re-testing it paired shows AG
-    // sparse beating AG dense 4/4 (median −41.5 ms). The gate is a
-    // constant (`SPARSE_TAIL_GATE`); the env override was removed.
-    //
-    // `prove_fast_union_ag` is the same union commit / lincheck / merged
-    // opening — only zerocheck round 1 differs — so `BLAKE3_ZC=rs` still
-    // isolates RS vs AG end to end on one witness.
+    // Compare the public prover calls end to end. The AG path also builds
+    // its witness in place, so use FLOCK_ZC_TIMING to isolate round 1.
     let zc_ag = match std::env::var("BLAKE3_ZC").as_deref() {
         Ok("ag") => {
             assert!(
-                cfg!(target_arch = "aarch64"),
-                "BLAKE3_ZC=ag requires aarch64 (the AG round-1 kernel is NEON)"
+                cfg!(any(target_arch = "aarch64", target_arch = "x86_64")),
+                "BLAKE3_ZC=ag requires aarch64 or x86-64"
             );
             true
         }
@@ -165,9 +152,8 @@ fn bench_one(n_blocks: usize, n_runs: usize) {
         "  merkle hash: {}   fs hash: {}",
         setup.pcs_params.merkle_hash, fs_hash
     );
-    // Generate n_runs + 2 distinct block vectors so each run hits a fresh
-    // witness (and therefore a fresh Fiat-Shamir transcript). The first is
-    // used for warm-up; the rest for measurements + one spare.
+    // Use the first input for warm-up and the proof report, then a fresh
+    // witness (and therefore a fresh Fiat-Shamir transcript) for each timed run.
     let mk_blocks = |seed: u64| {
         let mut rng = Rng::new(seed);
         (0..n_blocks)
@@ -184,13 +170,13 @@ fn bench_one(n_blocks: usize, n_runs: usize) {
     {
         let mut ch_p = fs();
         if zc_ag {
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             {
                 let (p, _, _) = setup.prove_fast_union_ag(&block_sets[0], &mut ch_p);
                 black_box(&p);
             }
-            #[cfg(not(target_arch = "aarch64"))]
-            panic!("BLAKE3_ZC=ag requires aarch64");
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            unreachable!("AG is unavailable on this architecture");
         } else {
             let (p, _, _) = setup.prove_fast(&block_sets[0], &mut ch_p);
             black_box(&p);
@@ -205,7 +191,7 @@ fn bench_one(n_blocks: usize, n_runs: usize) {
         let mut ch_p = fs();
         let t0 = Instant::now();
         if zc_ag {
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             {
                 let (p, _, _) = setup.prove_fast_union_ag(blocks, &mut ch_p);
                 black_box(&p);
@@ -229,9 +215,7 @@ fn bench_one(n_blocks: usize, n_runs: usize) {
         n_blocks as f64 / best_fast
     );
 
-    // Peak memory + verify time + serialized proof size (single prove), in
-    // WHICHEVER flavor is selected — this used to be RS-only, which would now
-    // silently drop these three lines from the default (AG) report.
+    // Measure the same zerocheck flavor as the timed runs.
     {
         let blocks_v = &block_sets[0];
         // Grind-free proofs fail PoW verification by design; skip the verify
@@ -250,7 +234,7 @@ fn bench_one(n_blocks: usize, n_runs: usize) {
             );
         };
         if zc_ag {
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             {
                 reset_peak();
                 let mut ch_p = fs();
