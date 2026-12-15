@@ -242,6 +242,13 @@ fn _generate_straight_line_program_paired() {
     }
 }
 #[test]
+fn pairing_without_shared_sums_matches_matrix() {
+    // Run the same gate count, depth and basis checks on the 1,650-XOR
+    // control without writing a third generated program to the checkout.
+    paired_program(false);
+}
+
+#[test]
 fn generated_encoders_match_source() {
     assert!(
         derived_program() == include_str!("slp_derived.rs"),

@@ -556,7 +556,17 @@ fn paired_jet_differences_have_rank_four() {
     let sums = subset_sums(jets.first_chunk().unwrap());
     let span = sums.into_iter().collect::<HashSet<_>>();
     assert_eq!(span.len(), 16);
-    assert_eq!(jets.into_iter().collect::<HashSet<_>>(), span);
+    assert_eq!(jets.iter().copied().collect::<HashSet<_>>(), span);
+
+    // The subset index is a row of W. Count uses before Paar shares gates.
+    let mut weights = [0; 4];
+    for jet in jets {
+        let subset = sums.iter().position(|&sum| sum == jet).unwrap();
+        for (bit, weight) in weights.iter_mut().enumerate() {
+            *weight += (subset >> bit) & 1;
+        }
+    }
+    assert_eq!(weights, [38, 35, 39, 35]);
 
     // For each power of z1, write the numerator as a + b z3 + c z2 + d z2 z3.
     // Flipping z2 and z3 changes it by b + c + d + d(z2 + z3).

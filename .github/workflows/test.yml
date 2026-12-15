@@ -117,6 +117,7 @@ jobs:
             deps=$(mktemp)
             cargo rustc --locked --profile check -p flock-core --lib "$@" -- --emit="dep-info=$deps"
             actual=$(grep -oE 'genus95_curve_code/slp_[a-z0-9_]+\.rs' "$deps" | sort -u)
+            rm -f "$deps"
             if [[ "$actual" != "genus95_curve_code/$expected" ]]; then
               echo "Expected $expected, found $actual" >&2
               exit 1
@@ -132,6 +133,9 @@ jobs:
         if: matrix.arch == 'arm64'
         run: |
           cargo test --locked --release -p flock-core --features ag-pair-1601 --lib -- genus95_curve_code:: zerocheck::ag_skip::
+          cargo test --locked --release -p flock-prover --features ag-pair-1601 --lib -- --ignored \
+            prove_fast_union_ag_roundtrip prove_fast_union_ag_partial_utilization_roundtrip
+
       # The two #[ignore] tape-region pin tests — the byte-format gate for
       # the tower tape walkers (tower::chain / tower::node). Both arch legs
       # run them: off aarch64 the leaf/outer zerocheck dispatch takes the RS
