@@ -27,7 +27,7 @@ use crate::{
     field::{F128, F256Unreduced},
     genus95_curve_code::{
         messages::BaseMessage, product::extended_base_product_message,
-        slp_derived::encode_straight_line_program_derived,
+        slp_pair::encode_straight_line_program_derived,
     },
     zerocheck::BlockCoverage,
 };
@@ -323,7 +323,7 @@ fn derived_m() -> &'static [u64; 160] {
 }
 
 /// Direct bitsliced encode `out = M · inp`: one XOR per set bit of each row.
-/// The generated `super::slp_derived` provides the optimized form.
+/// The generated `super::slp_pair` provides the optimized form.
 #[inline]
 unsafe fn encode_direct(m: &[u64; 160], inp: &[uint8x16_t; 64], out: &mut [uint8x16_t; 160]) {
     unsafe {
@@ -443,7 +443,7 @@ pub fn round1_raw_packed(
     round1_raw(&ap, &bp, &cp, eq, n)
 }
 
-/// Round-1 via the Paar straight-line encode (`super::slp_derived`): bit-slice
+/// Round-1 via the Paar straight-line encode (`super::slp_pair`): bit-slice
 /// a/b/c, run the SLP on planes, product, fold. No *output* transpose (the SLP
 /// works on planes directly; it pays an *input* transpose instead). Output
 /// matches [`round1_raw_packed`] on the 158 fresh coords + `wbar`.
@@ -1138,8 +1138,6 @@ fn bitslice_block_into(
 
 #[cfg(test)]
 mod tests {
-    use std::fs::write;
-
     use crate::{
         genus95_curve_code::{
             BaseMessage, product_code_message,
@@ -1335,18 +1333,5 @@ mod tests {
                 "bank0 + bank1 != wbar (n={n})"
             );
         }
-    }
-
-    /// Regenerate the original encoder with `cargo test --lib _generate_straight_line_program_derived -- --ignored`.
-    #[ignore]
-    #[test]
-    fn _generate_straight_line_program_derived() {
-        let src = crate::genus95_curve_code::encoder_gen::derived_program();
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/genus95_curve_code/slp_derived.rs"
-        );
-        write(path, src).expect("write slp_derived.rs");
-        eprintln!("wrote {path}");
     }
 }

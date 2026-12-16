@@ -1,8 +1,9 @@
-//! Test-only generator for the two AArch64 encoders. Both use the same 158
+//! Test-only generator for the AArch64 encoder and its controls. All use the 158
 //! nontrivial rows of the extension matrix, with two zero rows for padding.
 use std::{
     collections::{BTreeSet, HashMap},
-    fs::write,
+    fs::{File, write},
+    io::Write,
 };
 
 use super::sage_data::R_ROWS;
@@ -89,25 +90,42 @@ fn render(gates: &[Gate], rows: &[Row], generator: &str) -> String {
     src
 }
 
-pub(super) fn derived_program() -> String {
+// Evaluate all 64 basis inputs in parallel. The unfactored original circuit
+// can have several remaining wires per row. Reduce them in render's order.
+fn check_program(gates: &[Gate], rows: &[Row], cost: usize, depth: usize) {
+    let xor = |(a, da): (u64, usize), (b, db): (u64, usize)| (a ^ b, 1 + da.max(db));
+    let mut wires: Vec<_> = (0..64).map(|i| (1u64 << i, 0)).collect();
+    for &(a, b) in gates {
+        wires.push(xor(wires[a], wires[b]));
+    }
+    assert_eq!(rows.len(), 160);
+    let mut count = gates.len();
+    let mut longest = 0;
+    for (k, row) in rows.iter().enumerate() {
+        let (mask, d) = row
+            .iter()
+            .map(|&i| wires[i])
+            .reduce(xor)
+            .unwrap_or_default();
+        assert_eq!(mask, R_ROWS.get(64 + k).copied().unwrap_or(0), "row {k}");
+        count += row.len().saturating_sub(1);
+        longest = longest.max(d);
+    }
+    assert_eq!((count, longest), (cost, depth));
+}
+
+fn derived_program() -> String {
     let mut rows: Vec<Row> = R_ROWS[64..]
         .iter()
         .map(|&mask| (0..64).filter(|&j| (mask >> j) & 1 != 0).collect())
         .collect();
     rows.resize_with(160, Row::new);
     let gates = paar(&mut rows, 64);
-    let chain: usize = rows.iter().map(|r| r.len().saturating_sub(1)).sum();
-    eprintln!(
-        "SLP(derived M): {} gates + {} chain XORs = {} total ops",
-        gates.len(),
-        chain,
-        gates.len() + chain
-    );
-
+    check_program(&gates, &rows, 1805, 13);
     render(
         &gates,
         &rows,
-        "round1::tests::_generate_straight_line_program_derived",
+        "encoder_gen::_generate_straight_line_program_derived",
     )
 }
 
@@ -185,21 +203,10 @@ fn paired_program(factor: bool) -> String {
         outputs[j].insert(emit_xor(&mut gates, representatives[k], differences[k]));
     }
 
-    // Evaluate all 64 basis inputs in parallel, including the two padding rows.
-    let mut masks: Vec<u64> = (0..64).map(|k| 1 << k).collect();
-    let mut depth = vec![0; 64];
-    for &(a, b) in &gates {
-        masks.push(masks[a] ^ masks[b]);
-        depth.push(1 + depth[a].max(depth[b]));
-    }
     for (k, row) in outputs.iter().enumerate() {
         assert_eq!(row.len(), usize::from(k < m.len()));
-        assert_eq!(
-            row.first().map_or(0, |&i| masks[i]),
-            m.get(k).copied().unwrap_or(0),
-            "row {k}"
-        );
     }
+    check_program(&gates, &outputs, if factor { 1601 } else { 1650 }, 14);
     let costs = [
         input_cost,
         prefix - input_cost,
@@ -214,13 +221,23 @@ fn paired_program(factor: bool) -> String {
             [32, 0, 1539, 79]
         }
     );
-    assert_eq!(depth.into_iter().max(), Some(14));
     eprintln!("Paired encoder: {costs:?} = {} XORs, depth 14", gates.len());
     render(
         &gates,
         &outputs,
         "encoder_gen::_generate_straight_line_program_paired",
     )
+}
+
+/// Write the original 1,805-XOR control outside the production source tree.
+#[ignore]
+#[test]
+fn _generate_straight_line_program_derived() {
+    let path = std::env::var_os("AG_BASE_CONTROL").expect("set AG_BASE_CONTROL to a new file");
+    File::create_new(path)
+        .expect("choose a new control file")
+        .write_all(derived_program().as_bytes())
+        .expect("write the original control");
 }
 
 /// Set `AG_PAIR_CONTROL` to a new path to generate the pairing control instead.
@@ -232,7 +249,6 @@ fn _generate_straight_line_program_paired() {
         "/src/genus95_curve_code/slp_pair.rs"
     );
     if let Some(control) = std::env::var_os("AG_PAIR_CONTROL") {
-        use std::{fs::File, io::Write};
         File::create_new(control)
             .expect("choose a new control file")
             .write_all(paired_program(false).as_bytes())
@@ -241,20 +257,20 @@ fn _generate_straight_line_program_paired() {
         write(path, paired_program(true)).expect("write slp_pair.rs");
     }
 }
+
+#[test]
+fn original_coordinates_match_matrix() {
+    derived_program();
+}
+
 #[test]
 fn pairing_without_shared_sums_matches_matrix() {
-    // Run the same gate count, depth and basis checks on the 1,650-XOR
-    // control without writing a third generated program to the checkout.
     paired_program(false);
 }
 
 #[test]
-fn generated_encoders_match_source() {
-    assert!(
-        derived_program() == include_str!("slp_derived.rs"),
-        "stale slp_derived.rs"
-    );
-    // Read at test time so the ignored generator can also recreate a missing file.
+fn generated_encoder_matches_source() {
+    // Reading at test time allows a non-Arm build to recreate a missing source.
     let paired = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/genus95_curve_code/slp_pair.rs"

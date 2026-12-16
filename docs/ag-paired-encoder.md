@@ -331,7 +331,7 @@ Division by $t$ identifies $\mathcal L_X(D)$ with $\mathcal L_X(D+\operatorname{
 
 ## Circuit construction and XOR counts
 
-Flock uses Paar's greedy algorithm to generate `slp_derived.rs`.
+The original encoder used Paar's greedy algorithm on the rows of $M$.
 The paired generator in `encoder_gen.rs` calls the same pass on $H$ and then on the representatives and differences together.
 Including the correction in the joint pass lets Paar share partial sums across both kinds of outputs.
 Both generators read `R_ROWS[64..]` and emit the 158 output rows followed by two zeros.
@@ -384,63 +384,62 @@ The 1,597 simplification was not a timed variant.
 The alternative basis did not consistently reduce both encoder replay and padded first-round time relative to 1,601
 across the two measured input sizes. The implementation keeps the first four rows and omits the extra simplification pass.
 The two smaller timed sources are experimental controls outside this repository.
-Only the original and the 1,601-gate encoders are selectable.
+The AArch64 kernel uses the 1,601-gate encoder in `slp_pair.rs`.
 
 ### Regeneration and equivalence
 
-For each paired circuit it emits, the repository generator checks all 64 basis inputs in parallel by propagating wire masks through the gates.
+For each of the three circuits in the table, the test-only generator checks all 64 basis inputs in parallel by propagating wire masks through the gates.
 The results must equal the 158 rows of $M$ in order followed by two zeros.
 Linearity extends this check to every input.
-Run the generator with the default features to write `slp_pair.rs`.
-To emit the pairing control separately, set `AG_PAIR_CONTROL` to a new file path.
+The tests also check each circuit's XOR count and depth.
+The first command below rewrites `slp_pair.rs`. If this file is missing, run it on a non-AArch64 host
+where the generated kernel is excluded from the build. The remaining commands write the two
+controls to new files outside the source tree.
 
 ```sh
 cargo test --locked --release -p flock-core --lib _generate_straight_line_program_paired -- --ignored --nocapture
 work=$(mktemp -d)
-AG_PAIR_CONTROL="$work/control.rs" cargo test --locked --release -p flock-core --lib \
+AG_BASE_CONTROL="$work/original-1805.rs" cargo test --locked --release -p flock-core --lib \
+  _generate_straight_line_program_derived -- --ignored --nocapture
+AG_PAIR_CONTROL="$work/paired-1650.rs" cargo test --locked --release -p flock-core --lib \
   _generate_straight_line_program_paired -- --ignored --nocapture
 ```
 
-To compare both generated programs byte for byte with the checked-in files, run
-`cargo test --locked -p flock-core --lib generated_encoders_match_source` from the source checkout with LF line endings.
+To compare the generated program byte for byte with the checked-in source, run
+`cargo test --locked -p flock-core --lib generated_encoder_matches_source` from the source checkout with LF line endings.
 This check is independent of the target CPU. It reads `slp_pair.rs` at the path recorded during the build.
 
-## Selecting the circuit
+## AArch64 kernel
 
-On AArch64, the `ag-pair-1601` feature of `flock-core` selects `slp_pair.rs` at compile time.
-The `flock-prover` feature of the same name forwards this choice to `flock-core`.
-The default build uses `slp_derived.rs`. Other targets do not compile this NEON kernel.
-The feature lets AArch64 users compare the two circuits on their workloads.
-The generated code has no runtime permutation, matrix lookup or feature check.
+The generated code has no runtime permutation or matrix lookup.
 The two padding slots are zero just after encoding. The local product can write nonzero values there,
 so only its first 158 output slots contribute to the higher-order product coordinates.
 
 ### Native checks on AArch64
 
-Run the encoder and AG skip tests with each circuit on an AArch64 host with NEON and PMULL support.
+Run the encoder and AG skip tests on an AArch64 host with NEON and PMULL support.
 The existing round-one fold uses PMULL.
 The test `encoded_products_match_every_basis_pair` packs the 64 unit vectors into each half of the input planes.
 It compares both halves of all 160 encoded planes with `derived_m()`.
 For all 4,096 basis pairs it compares the low half of the first 158 product planes from `product_bs` with `product_code_message`.
 Separate tests cover the fused product and fold.
-Both encoders produce identical outputs, so output tests alone cannot detect a disconnected feature.
-Arm CI checks feature resolution through the normal dependencies of `flock-prover` and inspects the compiler dependency list for `flock-core` without `cfg(test)`.
-Only one encoder source may appear in that list, `slp_derived.rs` by default or `slp_pair.rs` with the feature enabled.
+Arm CI also proves and verifies BLAKE3 and SHA-256 batches, including a partially filled BLAKE3 batch.
 
 ```sh
 cargo test --locked --release -p flock-core --lib -- genus95_curve_code:: zerocheck::ag_skip::
-cargo test --locked --release -p flock-core --features ag-pair-1601 --lib -- genus95_curve_code:: zerocheck::ag_skip::
+cargo test --locked --release -p flock-prover --lib -- --ignored \
+  prove_fast_union_ag_roundtrip prove_fast_union_ag_partial_utilization_roundtrip
 ```
 
-### Comparing the two builds
+### Measuring the encoder in context
 
 The standalone `ag_breakdown` benchmark times a padded round-one kernel with 92 of 128 columns live, including the product and fold.
 A BLAKE3 Fast proof uses `prove_round1_banks_padded` in `zerocheck/ag_skip.rs` for its padded first round.
-Run both builds on the same AArch64 host.
+For a comparison, use a disposable checkout and replace only `slp_pair.rs` with one of the
+generated controls above. Run the same benchmarks for each build on the same AArch64 host.
 
 ```sh
 RAYON_NUM_THREADS=10 cargo bench --locked -p flock-prover --bench ag_breakdown -- 30 5
-RAYON_NUM_THREADS=10 cargo bench --locked -p flock-prover --bench ag_breakdown --features ag-pair-1601 -- 30 5
 ```
 
 To measure the same phase inside a verified Fast proof, run the BLAKE3 benchmark.
@@ -451,7 +450,6 @@ The benchmark verifies a separate proof on the warm-up input and prints its dige
 ```sh
 export RAYON_NUM_THREADS=2 BLAKE3_ZC=ag BLAKE3_LOG2S=16 BLAKE3_RUNS=3
 FLOCK_ZC_TIMING=1 cargo bench --locked -p flock-prover --bench blake3_proof
-FLOCK_ZC_TIMING=1 cargo bench --locked -p flock-prover --bench blake3_proof --features ag-pair-1601
 ```
 
 Check that the proof digests agree. For end-to-end comparisons, turn off phase logging,
@@ -459,7 +457,6 @@ alternate the build order and compare the same input in each pair. Keep the indi
 times instead of comparing the two best runs. Record the CPU, thread count, compiler
 flags and any changes to memory preallocation.
 
-The default stays at 1,805 gates. The paired program trades fewer source XORs for one
-extra level of dependencies. Register pressure and instruction scheduling vary by target.
-Before switching a workload, check that its padded round improves and that full proofs
-stay within the acceptable slowdown for that workload, including small batches.
+The paired program trades fewer source XORs for one extra level of dependencies.
+Register pressure and instruction scheduling vary by target. Check the padded round and full
+proof time separately, including small batches.

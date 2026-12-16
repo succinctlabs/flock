@@ -54,9 +54,8 @@ pub mod round1;
 mod sage_data;
 mod sampling;
 #[cfg(target_arch = "aarch64")]
-#[cfg_attr(feature = "ag-pair-1601", path = "slp_pair.rs")]
 #[rustfmt::skip]
-mod slp_derived;
+mod slp_pair;
 mod tables;
 
 #[cfg(test)]
