@@ -1,5 +1,16 @@
 # Four shared sums in the AG skip encoder
 
+The AArch64 prover uses one [generated encoder](../crates/flock-core/src/genus95_curve_code/slp_pair.rs).
+Pairing the inputs and outputs saves 155 XORs per operand. Sharing four sums saves another 49.
+The circuit depth increases from 13 to 14. The extension matrix, product message, proof format and verifier stay unchanged.
+
+To review the change, start with the [circuit counts](#circuit-construction-and-xor-counts)
+and [equivalence checks](#regeneration-and-equivalence). The
+[test generator](../crates/flock-core/src/genus95_curve_code/encoder_gen.rs)
+reconstructs the original circuit, the pairing control and the deployed circuit from the same matrix.
+
+## What the encoder computes
+
 In [Speeding up Sumcheck using Algebraic Geometry](https://eprint.iacr.org/2026/2494),
 Dalal, Bünz, Hemo and Rothblum write the product of two messages as $B(Ra,Rb)$ (Theorem 4.1).
 For binary operands $a,b$, Flock represents $B(Ra,Rb)$ as a 222-bit `ProductMessage`.
@@ -358,7 +369,8 @@ It preserves bits 32 through 63 for the correction and leaves all representative
 The pairing and change of coordinates save 155 gates.
 Computing $Hu$ costs 34 gates and removes 83 from joint synthesis, saving **49 more**.
 Together these changes save 204 gates (11.3%) under this synthesis rule.
-The Neoverse N2 comparison omitted the 1,650-gate control, so it cannot isolate the effect of precomputing $Hu$ on execution time.
+To isolate the effect of $Hu$ on execution time, compare the 1,601-gate circuit with the 1,650-gate control.
+The comparison with the original 1,805-gate circuit measures both changes together.
 
 ### Basis choice and executable code
 
@@ -392,22 +404,35 @@ For each of the three circuits in the table, the test-only generator checks all 
 The results must equal the 158 rows of $M$ in order followed by two zeros.
 Linearity extends this check to every input.
 The tests also check each circuit's XOR count and depth.
-The first command below rewrites `slp_pair.rs`. If this file is missing, run it on a non-AArch64 host
-where the generated kernel is excluded from the build. The remaining commands write the two
-controls to new files outside the source tree.
+
+Run these checks from the workspace root **before regenerating any source**.
+`generated_encoder_matches_source` reads the checked-in file at test time and requires byte-for-byte equality, including LF line endings.
+The checks run on any architecture.
 
 ```sh
+cargo test --locked --release -p flock-core --lib -- \
+  encoder_gen:: paired_jet_differences_have_rank_four
+```
+
+To regenerate the production file, run the following in a clean checkout.
+If the file is missing, run the generator on a non-AArch64 host where the kernel is excluded from the build.
+
+```sh
+unset AG_PAIR_CONTROL
 cargo test --locked --release -p flock-core --lib _generate_straight_line_program_paired -- --ignored --nocapture
+git diff --exit-code -- crates/flock-core/src/genus95_curve_code/slp_pair.rs
+```
+
+Generate the two controls at fresh paths outside the source tree.
+Each command refuses to overwrite an existing control file.
+
+```sh
 work=$(mktemp -d)
 AG_BASE_CONTROL="$work/original-1805.rs" cargo test --locked --release -p flock-core --lib \
   _generate_straight_line_program_derived -- --ignored --nocapture
 AG_PAIR_CONTROL="$work/paired-1650.rs" cargo test --locked --release -p flock-core --lib \
   _generate_straight_line_program_paired -- --ignored --nocapture
 ```
-
-To compare the generated program byte for byte with the checked-in source, run
-`cargo test --locked -p flock-core --lib generated_encoder_matches_source` from the source checkout with LF line endings.
-This check is independent of the target CPU. It reads `slp_pair.rs` at the path recorded during the build.
 
 ## AArch64 kernel
 
@@ -436,19 +461,22 @@ cargo test --locked --release -p flock-prover --lib -- --ignored \
 The standalone `ag_breakdown` benchmark times a padded round-one kernel with 92 of 128 columns live, including the product and fold.
 A BLAKE3 Fast proof uses `prove_round1_banks_padded` in `zerocheck/ag_skip.rs` for its padded first round.
 For a comparison, use a disposable checkout and replace only `slp_pair.rs` with one of the
-generated controls above. Run the same benchmarks for each build on the same AArch64 host.
+generated controls above. The source equality test will fail while a control occupies that path.
+Run the same benchmarks for each build on the same AArch64 host.
 
 ```sh
 RAYON_NUM_THREADS=10 cargo bench --locked -p flock-prover --bench ag_breakdown -- 30 5
 ```
 
-To measure the same phase inside a verified Fast proof, run the BLAKE3 benchmark.
+To inspect the first round inside a Fast proof, run the BLAKE3 benchmark.
 The `[ag-zc-timing]` line includes the round-one message, C opening and coverage counts.
 The full prove call also includes witness generation, commitment, later rounds and opening.
 The benchmark verifies a separate proof on the warm-up input and prints its digest.
+It uses a different deterministic input for each timed run. Match run indices across builds.
 
 ```sh
-export RAYON_NUM_THREADS=2 BLAKE3_ZC=ag BLAKE3_LOG2S=16 BLAKE3_RUNS=3
+unset FLOCK_NO_GRIND BLAKE3_NS BLAKE3_FULL_HEIGHT BLAKE3_ZERO_LINEAR BLAKE3_ZERO_INPUTS
+export RAYON_NUM_THREADS=2 BLAKE3_PROFILE=fast BLAKE3_ZC=ag BLAKE3_LOG2S=16 BLAKE3_RUNS=3
 FLOCK_ZC_TIMING=1 cargo bench --locked -p flock-prover --bench blake3_proof
 ```
 
