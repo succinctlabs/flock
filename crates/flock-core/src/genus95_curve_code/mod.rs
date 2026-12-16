@@ -41,6 +41,8 @@ pub use crate::genus95_curve_code::{
 mod artin_schreier;
 mod base_evaluator;
 mod constants;
+#[cfg(test)]
+mod encoder_gen;
 mod evaluator;
 mod field;
 mod messages;
@@ -53,7 +55,7 @@ mod sage_data;
 mod sampling;
 #[cfg(target_arch = "aarch64")]
 #[rustfmt::skip]
-mod slp_derived;
+mod slp_pair;
 mod tables;
 
 #[cfg(test)]

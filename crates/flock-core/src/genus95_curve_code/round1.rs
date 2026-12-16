@@ -1,17 +1,10 @@
-//! Production round-1 AG-code univariate round message kernel — eq-folded encode·product·fold, fused
-//! AB+C in a single pass over the witness.
+//! AArch64 round-one kernel for AG skip. Encode the two operands, compute
+//! their local products and fold them with the equality weights.
 //!
-//! Lifted verbatim from `benches/urm_bitslice.rs` (auto-generated genus-95
-//! by-point encode `M` (160×64) + Hasse/Leibniz product + GHASH fold), which is
-//! cross-checked byte-identical to a scalar reference. `aarch64`/NEON only (the
-//! production target); the packed-witness input path, the eq-from-`r` derivation,
-//! the 160→222 layout bridge, the `product_code_message` cross-check, and Metal
-//! land in later M1/M3 steps.
-//!
-//! Output is the 160 by-point FRESH product-code coordinates
-//! (D¹·64 | D²·64 | D³·32, two garbage rows at the D³ points 28/31). The 64
-//! systematic "value" coordinates are the raw witness product; the verifier
-//! reconstructs them from the zerocheck identity, so they are not emitted here.
+//! The encoder emits 64 first-order, 64 second-order and 30 third-order
+//! coefficients, followed by two zeros. The product uses the same layout,
+//! but its last two slots are unused and may be nonzero. The verifier
+//! reconstructs the 64 systematic coordinates from the zerocheck identity.
 
 use std::{
     arch::aarch64::{
@@ -34,7 +27,7 @@ use crate::{
     field::{F128, F256Unreduced},
     genus95_curve_code::{
         messages::BaseMessage, product::extended_base_product_message,
-        slp_derived::encode_straight_line_program_derived,
+        slp_pair::encode_straight_line_program_derived,
     },
     zerocheck::BlockCoverage,
 };
@@ -311,19 +304,8 @@ unsafe fn product_fold_bs(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Production path: encode against `M` derived from the M2 evaluator's own
-// extension, so the kernel emits coordinates in the evaluator's basis (identity
-// bridge to `product_code_message`). The legacy bench SLP (`M_MASK` /
-// `encode_slp`, a *different coordinate labeling* of the same code) was deleted
-// in the bloat sweep; `m_derived_from_evaluator_is_identity_bridge` pins the
-// bridge.
-// ---------------------------------------------------------------------------
-
-/// The by-point fresh encode `M` (160×64) for the genus-95 product code, derived
-/// once from the M2 evaluator's extension. Fresh slot `s` (0..158) == evaluator
-/// product coord `64 + s` (order1|order2|order3); slots 158,159 are D³ garbage
-/// (only 30 D³ points exist). Built lazily from `extended_base_product_message`.
+/// Reference encoder matrix in the evaluator's coordinate order. Rows `0..158`
+/// are product coordinates `64..222`. The last two rows are zero padding.
 fn derived_m() -> &'static [u64; 160] {
     static M: OnceLock<[u64; 160]> = OnceLock::new();
     M.get_or_init(|| {
@@ -341,7 +323,7 @@ fn derived_m() -> &'static [u64; 160] {
 }
 
 /// Direct bitsliced encode `out = M · inp`: one XOR per set bit of each row.
-/// The generated `super::slp_derived` provides the optimized form.
+/// The generated `super::slp_pair` provides the optimized form.
 #[inline]
 unsafe fn encode_direct(m: &[u64; 160], inp: &[uint8x16_t; 64], out: &mut [uint8x16_t; 160]) {
     unsafe {
@@ -413,7 +395,7 @@ pub fn blocks_from_packed(packed: &[u8]) -> Vec<[uint8x16_t; 64]> {
 }
 
 /// Raw fused AB+C round-1 over pre-bitsliced blocks: returns the AB product
-/// fresh coords (160, D-scaled; slots 158/159 garbage) and the folded C message
+/// fresh coords (160, D-scaled; last two slots unused) and the folded C message
 /// `wbar` (64, D-scaled) WITHOUT encoding C. The AG-skip protocol sends `wbar`
 /// (the c message) directly, not its codeword, so the prover wants it raw.
 pub fn round1_raw(
@@ -461,14 +443,7 @@ pub fn round1_raw_packed(
     round1_raw(&ap, &bp, &cp, eq, n)
 }
 
-// ---------------------------------------------------------------------------
-// Fast derived-`M` encode: four-Russians LUT (row-major) + in-register product.
-// This replaces `encode_direct` on the production path (~10× faster). The LUT is
-// built from `derived_m`, so the kernel stays in the evaluator's basis (identity
-// bridge). Same four-Russians blocking the M2 evaluator already uses.
-// ---------------------------------------------------------------------------
-
-/// Round-1 via the Paar straight-line encode (`super::slp_derived`): bit-slice
+/// Round-1 via the Paar straight-line encode (`super::slp_pair`): bit-slice
 /// a/b/c, run the SLP on planes, product, fold. No *output* transpose (the SLP
 /// works on planes directly; it pays an *input* transpose instead). Output
 /// matches [`round1_raw_packed`] on the 158 fresh coords + `wbar`.
@@ -1163,16 +1138,9 @@ fn bitslice_block_into(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::{BTreeSet, HashMap},
-        fs::write,
-    };
-
     use crate::{
         genus95_curve_code::{
-            BaseMessage,
-            product::extended_base_product_message,
-            product_code_message,
+            BaseMessage, product_code_message,
             round1::{
                 F128, derived_m, round1_raw_packed, round1_straight_line_program_packed,
                 round1_straight_line_program_packed_banks,
@@ -1182,27 +1150,10 @@ mod tests {
         test_rng::Rng,
     };
 
-    /// Derive the by-point fresh encode `M` from the M2 evaluator's OWN extension
-    /// (`extended_base_product_message`), so the kernel speaks the evaluator's
-    /// coordinate convention by construction. Slot `s` (0..158) maps to evaluator
-    /// product coord `64 + s` (order1|order2|order3); slots 158,159 are D³ garbage
-    /// (only 30 D³ points exist). The per-row product through this `M` must then
-    /// equal `product_code_message` *with the identity bridge* — proving the
-    /// legacy bench `M_MASK` (since deleted) and the evaluator were the same code
-    /// in a different coordinate labeling, and that deriving `M` from the
-    /// evaluator reconciles them.
+    /// Compare products in the evaluator's order without relabeling coordinates.
     #[test]
     fn m_derived_from_evaluator_is_identity_bridge() {
-        let mut m_eval = [0u64; 160];
-        for j in 0..64 {
-            let ext = extended_base_product_message(BaseMessage(1u64 << j));
-            for s in 0..158 {
-                if ext.get_bit(64 + s) {
-                    m_eval[s] |= 1u64 << j;
-                }
-            }
-        }
-
+        let m_eval = derived_m();
         let mut rng = Rng(0xD00D_F00D_0000_0001);
         for _ in 0..4096 {
             let a = rng.next_u64();
@@ -1235,8 +1186,48 @@ mod tests {
         }
     }
 
-    /// The Paar SLP path equals the trusted `encode_direct` path — validates the
-    /// generated `slp_derived::encode_straight_line_program_derived` against the derived `M`.
+    /// Check both halves of every encoded plane and all 64 × 64 basis products.
+    #[test]
+    fn encoded_products_match_every_basis_pair() {
+        use super::{
+            encode_straight_line_program_derived as encode, product_bs, vdupq_n_u8, vdupq_n_u64,
+            vgetq_lane_u64, vreinterpretq_u8_u64, vreinterpretq_u64_u8,
+        };
+
+        // For each left input, bit j holds the product with the jth right input.
+        // SAFETY: The kernel receives full arrays of NEON vectors on AArch64.
+        unsafe {
+            let right = std::array::from_fn(|j| vreinterpretq_u8_u64(vdupq_n_u64(1u64 << j)));
+            let mut right_jets = [vdupq_n_u8(0x55); 160];
+            encode(&right, &mut right_jets);
+            for (k, &mask) in derived_m().iter().enumerate() {
+                let row = vreinterpretq_u64_u8(right_jets[k]);
+                assert_eq!(vgetq_lane_u64::<0>(row), mask, "low half of row {k}");
+                assert_eq!(vgetq_lane_u64::<1>(row), mask, "high half of row {k}");
+            }
+            for i in 0..64 {
+                let mut left = [vdupq_n_u8(0); 64];
+                left[i] = vdupq_n_u8(0xff);
+                let mut left_jets = [vdupq_n_u8(0); 160];
+                let mut products = [vdupq_n_u8(0); 160];
+                encode(&left, &mut left_jets);
+                product_bs(&left_jets, &right_jets, &left, &right, &mut products);
+                let bits = products.map(|plane| vgetq_lane_u64::<0>(vreinterpretq_u64_u8(plane)));
+                for j in 0..64 {
+                    let expected = product_code_message(BaseMessage(1 << i), BaseMessage(1 << j));
+                    for (k, word) in bits[..158].iter().enumerate() {
+                        assert_eq!(
+                            (word >> j) & 1 != 0,
+                            expected.get_bit(k + 64),
+                            "{i},{j},{k}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compare the full packed kernel with the raw reference, including odd block counts.
     #[test]
     fn round1_straight_line_program_matches_raw() {
         let mut rng = Rng(0x9ABC_DEF0);
@@ -1342,109 +1333,5 @@ mod tests {
                 "bank0 + bank1 != wbar (n={n})"
             );
         }
-    }
-
-    /// CODEGEN: Paar greedy SLP for the derived `M`, emitted to
-    /// `src/genus95_curve_code/slp_derived.rs`. Run:
-    /// `cargo test --release --lib _generate_straight_line_program_derived -- --ignored --nocapture`.
-    #[ignore]
-    #[test]
-    fn _generate_straight_line_program_derived() {
-        let m = derived_m();
-        // Rows over signals; signals 0..64 are the inputs. Paar repeatedly pulls
-        // out the most-common co-occurring pair into a new signal (one XOR gate).
-        let mut rows: Vec<BTreeSet<usize>> = (0..160)
-            .map(|k| (0..64).filter(|&j| (m[k] >> j) & 1 == 1).collect())
-            .collect();
-        let mut gates: Vec<(usize, usize)> = Vec::new();
-        let mut next = 64usize;
-        loop {
-            let mut counts: HashMap<(usize, usize), u32> = HashMap::new();
-            for row in &rows {
-                let v: Vec<usize> = row.iter().copied().collect();
-                for i in 0..v.len() {
-                    for j in (i + 1)..v.len() {
-                        *counts.entry((v[i], v[j])).or_insert(0) += 1;
-                    }
-                }
-            }
-            // Deterministic pick: highest count, ties broken by smallest pair.
-            let mut best: Option<((usize, usize), u32)> = None;
-            for (&pair, &c) in &counts {
-                best = match best {
-                    Some((bp, bc)) if bc > c || (bc == c && bp < pair) => Some((bp, bc)),
-                    _ => Some((pair, c)),
-                };
-            }
-            let ((a, b), cnt) = match best {
-                Some(x) => x,
-                None => break,
-            };
-            if cnt < 2 {
-                break;
-            }
-            let s = next;
-            next += 1;
-            gates.push((a, b));
-            for row in &mut rows {
-                if row.contains(&a) && row.contains(&b) {
-                    row.remove(&a);
-                    row.remove(&b);
-                    row.insert(s);
-                }
-            }
-        }
-        let chain: usize = rows.iter().map(|r| r.len().saturating_sub(1)).sum();
-        eprintln!(
-            "SLP(derived M): {} gates + {} chain XORs = {} total ops",
-            gates.len(),
-            chain,
-            gates.len() + chain
-        );
-
-        let sig = |i: usize| {
-            if i < 64 {
-                format!("inp[{i}]")
-            } else {
-                format!("s{i}")
-            }
-        };
-        let mut src = String::new();
-        src.push_str(
-            "//! AUTO-GENERATED by `round1::tests::_generate_straight_line_program_derived` — Paar greedy\n",
-        );
-        src.push_str(
-            "//! straight-line program for the evaluator-derived `M` (160x64). Do not edit.\n",
-        );
-        src.push_str("use std::arch::aarch64::*;\n\n");
-        src.push_str("#[inline(never)]\n");
-        src.push_str("pub(crate) unsafe fn encode_straight_line_program_derived(inp: &[uint8x16_t; 64], out: &mut [uint8x16_t; 160]) {\n    unsafe {\n");
-        for (g, &(a, b)) in gates.iter().enumerate() {
-            src.push_str(&format!(
-                "        let s{} = veorq_u8({}, {});\n",
-                64 + g,
-                sig(a),
-                sig(b)
-            ));
-        }
-        for k in 0..160 {
-            let v: Vec<usize> = rows[k].iter().copied().collect();
-            if v.is_empty() {
-                src.push_str(&format!("        out[{k}] = vdupq_n_u8(0);\n"));
-            } else {
-                let mut e = sig(v[0]);
-                for &x in &v[1..] {
-                    e = format!("veorq_u8({}, {})", e, sig(x));
-                }
-                src.push_str(&format!("        out[{k}] = {e};\n"));
-            }
-        }
-        src.push_str("    }\n}\n");
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/genus95_curve_code/slp_derived.rs"
-        );
-        write(path, src).expect("write slp_derived.rs");
-        eprintln!("wrote {path}");
     }
 }

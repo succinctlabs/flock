@@ -444,3 +444,142 @@ fn base_functional_circuit_census() {
         l.input_count + distinct_builds + pairs,
     );
 }
+
+pub(super) fn point_pairs() -> Vec<(usize, usize)> {
+    // Equation (A.3) orders points by their z labels except in the fourth fiber.
+    let mut pairs = Vec::with_capacity(32);
+    for fiber in 0..8 {
+        let labels = if fiber == 3 {
+            [0, 1, 2, 3, 5, 6, 4, 7]
+        } else {
+            [0, 1, 2, 3, 4, 5, 6, 7]
+        };
+        for (i, &label) in labels.iter().enumerate() {
+            let j = labels.iter().position(|&z| z == (label ^ 0b011)).unwrap();
+            if i < j {
+                pairs.push((8 * fiber + i, 8 * fiber + j));
+            }
+        }
+    }
+    assert_eq!(pairs.len(), 32);
+    pairs
+}
+
+// For each pair, a*u + b*(u + s) = (a + b)*u + b*s over F2.
+// The low half selects the u terms and the high half selects the s terms.
+pub(super) fn paired_coordinates(row: u64, pairs: &[(usize, usize)]) -> u64 {
+    let mut mask = 0;
+    for (k, &(i, j)) in pairs.iter().enumerate() {
+        let a = (row >> i) & 1;
+        let b = (row >> j) & 1;
+        mask |= ((a ^ b) << k) | (b << (32 + k));
+    }
+    mask
+}
+
+pub(super) fn jet_pairs(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut jets = Vec::with_capacity(79);
+    for start in [0, 64, 128] {
+        for &(i, j) in pairs {
+            assert_eq!(start + i < 158, start + j < 158);
+            if start + j < 158 {
+                jets.push((start + i, start + j));
+            }
+        }
+    }
+    assert_eq!(jets.len(), 79);
+    jets
+}
+
+// Entry k is the XOR of the rows selected by the set bits of k.
+pub(super) fn subset_sums(rows: &[u32; 4]) -> [u32; 16] {
+    let mut sums = [0; 16];
+    for (bit, &row) in rows.iter().enumerate() {
+        let n = 1 << bit;
+        for i in 0..n {
+            sums[n + i] = sums[i] ^ row;
+        }
+    }
+    sums
+}
+
+/// When inputs agree within each pair, the jet and numerator differences
+/// have the same 16 distinct rows.
+/// See `docs/ag-paired-encoder.md` for the action of the deck transformation.
+#[test]
+fn paired_jet_differences_have_rank_four() {
+    use crate::genus95_curve_code::{
+        constants::BASE_Y_DEGREE,
+        sage_data::{BASE_GAMMA_SLOT_MASKS, R_ROWS},
+    };
+
+    let pairs = point_pairs();
+    let restrict = |row| paired_coordinates(row, &pairs) as u32;
+    let m = &R_ROWS[64..];
+    assert!(m.iter().all(|row| row.count_ones().is_multiple_of(2)));
+    let full: Vec<_> = jet_pairs(&pairs)
+        .into_iter()
+        .map(|(i, j)| m[i] ^ m[j])
+        .collect();
+
+    // The full difference map LM has rank 36. Restricting to equal values within pairs gives C.
+    let mut pivots = [0u64; 64];
+    for mut row in full.iter().copied() {
+        while row != 0 {
+            let i = row.trailing_zeros() as usize;
+            if pivots[i] == 0 {
+                pivots[i] = row;
+                break;
+            }
+            row ^= pivots[i];
+        }
+    }
+    assert_eq!(pivots.iter().filter(|&&x| x != 0).count(), 36);
+    let jets = full.iter().copied().map(restrict).collect::<Vec<_>>();
+
+    // For the first-order pair (9, 10), the second members select the correction.
+    let correction = paired_coordinates(full[5], &pairs) >> 32;
+    assert_eq!(pairs[5], (9, 10));
+    assert_eq!(jets[5], 0x9666_5996);
+    assert_eq!(correction, 0xaa10_e49e);
+    // Set only input 1. The two terms cancel.
+    assert_eq!(pairs[1], (1, 2));
+    assert_eq!((jets[5] >> 1) & 1, 1);
+    assert_eq!((correction >> 1) & 1, 1);
+    assert_eq!((full[5] >> 1) & 1, 0);
+    assert_eq!(
+        &jets[..4],
+        &[0x7fc2_1cb9, 0x555a_6aa5, 0x3cc3_cccc, 0xaaa5_955a]
+    );
+
+    // All subset sums must be distinct. Every sum occurs as a jet difference.
+    let sums = subset_sums(jets.first_chunk().unwrap());
+    let span = sums.into_iter().collect::<HashSet<_>>();
+    assert_eq!(span.len(), 16);
+    assert_eq!(jets.iter().copied().collect::<HashSet<_>>(), span);
+
+    // The subset index is a row of W. Count uses before Paar shares gates.
+    let mut weights = [0; 4];
+    for jet in jets {
+        let subset = sums.iter().position(|&sum| sum == jet).unwrap();
+        for (bit, weight) in weights.iter_mut().enumerate() {
+            *weight += (subset >> bit) & 1;
+        }
+    }
+    assert_eq!(weights, [38, 35, 39, 35]);
+
+    // For each power of z1, write the numerator as a + b z3 + c z2 + d z2 z3.
+    // Flipping z2 and z3 changes it by b + c + d + d(z2 + z3).
+    let mut coefficients = HashSet::new();
+    let stride = BASE_Y_DEGREE * BASE_X_POWER_COUNT;
+    for block in BASE_GAMMA_SLOT_MASKS.chunks(4 * stride) {
+        for i in 0..stride {
+            let [b] = block[stride + i];
+            let [c] = block[2 * stride + i];
+            let [d] = block[3 * stride + i];
+            coefficients.insert(restrict(b ^ c ^ d));
+            coefficients.insert(restrict(d));
+        }
+    }
+    assert_eq!(coefficients, span);
+}

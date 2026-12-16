@@ -99,6 +99,23 @@ jobs:
       - name: cargo test
         run: cargo test --release --workspace
 
+      - name: Prove and verify AG proofs on AArch64
+        if: matrix.arch == 'arm64'
+        shell: bash
+        run: |
+          tests=(
+            r1cs_hashes::blake3::tests::prove_fast_union_ag_roundtrip
+            r1cs_hashes::blake3::tests::prove_fast_union_ag_partial_utilization_roundtrip
+            r1cs_hashes::sha2::tests::sha2_prove_fast_union_ag_roundtrip
+          )
+          # libtest accepts filters that match zero tests. Check each name first.
+          run=(cargo test --locked --release -p flock-prover --lib -- --ignored --exact "${tests[@]}")
+          listed=$("${run[@]}" --list)
+          for name in "${tests[@]}"; do
+            grep -Fxq "$name: test" <<< "$listed" || { echo "Missing AG test $name" >&2; exit 1; }
+          done
+          "${run[@]}"
+
       # The two #[ignore] tape-region pin tests — the byte-format gate for
       # the tower tape walkers (tower::chain / tower::node). Both arch legs
       # run them: off aarch64 the leaf/outer zerocheck dispatch takes the RS
