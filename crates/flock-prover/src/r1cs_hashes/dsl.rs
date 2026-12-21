@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use flock_core::circuit::boolean::{
     BooleanCircuit, BooleanGate, BooleanGateError, CircuitBuilder, ColumnRole, ColumnVisitor,
-    LinearExpr, SchemaOperation, Var,
+    LinearExpr, PhysicalLayout, SchemaOperation, ValueId, Var, WalkPlan,
 };
+use flock_core::r1cs::SparseBinaryMatrix;
 
 mod addition;
 #[cfg(test)]
@@ -35,6 +36,55 @@ pub fn boolean_gate(
 
 /// A 32-bit word of expressions, little-endian.
 pub type Word = [LinearExpr; 32];
+
+/// A circuit's values at the positions of a hand-written layout, a field at
+/// a time ([`BooleanCircuit::layout_at`]).
+pub(super) struct Placement(Vec<usize>);
+
+impl Placement {
+    /// Nothing placed but the constant one, at `one`.
+    pub(super) fn new(circuit: &BooleanCircuit, one: usize) -> Self {
+        let mut at = vec![usize::MAX; circuit.value_count()];
+        at[circuit.one().index()] = one;
+        Self(at)
+    }
+
+    /// `values` in order from `base`.
+    pub(super) fn place(&mut self, values: &[ValueId], base: usize) {
+        for (value, position) in values.iter().zip(base..) {
+            self.0[value.index()] = position;
+        }
+    }
+
+    pub(super) fn layout(self, circuit: &BooleanCircuit) -> PhysicalLayout {
+        circuit
+            .layout_at(self.0)
+            .expect("the hand-written layout places every value of its DSL twin")
+    }
+}
+
+/// `A_0`, `B_0` and the walk that reproduces them ([`at_layout`]).
+pub(super) type AtLayout = (SparseBinaryMatrix, SparseBinaryMatrix, Arc<WalkPlan>);
+
+/// A hand-written relation from its DSL twin: `circuit` lowered at `layout`
+/// to the block matrices `A_0` and `B_0`, and its structural walk at the
+/// same layout. One circuit and one layout give both, so the walk is the
+/// matrices' ([`flock_core::r1cs::BlockR1cs::with_walk`]).
+pub(super) fn at_layout(
+    circuit: &BooleanCircuit,
+    layout: &PhysicalLayout,
+    k_log: usize,
+    k_skip: usize,
+) -> AtLayout {
+    // The block matrices are the same at every batch size.
+    let r1cs = circuit
+        .to_block_r1cs_with_layout(k_log, k_skip, 3, layout)
+        .expect("the hand-written layout fits its block");
+    let walk = circuit
+        .walk_plan_with_layout(layout)
+        .expect("the hand-written layout places every value of its DSL twin");
+    (r1cs.a_0, r1cs.b_0, Arc::new(walk))
+}
 
 pub(super) fn physical_witness(
     logical: &[bool],

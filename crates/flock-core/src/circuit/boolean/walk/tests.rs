@@ -1,7 +1,9 @@
 use crate::circuit::boolean::tests::support;
 use crate::circuit::boolean::{ForwardTrace, LoweredCircuit, LoweringMode, WalkError, WalkPlan};
+use std::sync::Arc;
+
 use crate::field::F128;
-use crate::lincheck::LincheckCircuit;
+use crate::lincheck::{CscCircuit, LincheckCircuit, MatrixSide};
 use crate::r1cs::{BlockR1cs, SparseBinaryMatrix};
 
 fn capacity_log(required: usize) -> usize {
@@ -49,6 +51,65 @@ fn check_transpose(plan: &WalkPlan, matrix: &BlockR1cs) {
         adapter.fold_alpha_batched(alpha, &ea),
         sparse.fold_alpha_batched(alpha, &ea)
     );
+    assert_eq!(adapter.fold_split(&eb), sparse.fold_split(&eb));
+    let ws = [(&ea[..], &eb[..]), (&ec[..], &ea[..])];
+    assert_eq!(adapter.fold_split_many(&ws), sparse.fold_split_many(&ws));
+    for (side, m) in [(MatrixSide::A, &matrix.a_0), (MatrixSide::B, &matrix.b_0)] {
+        assert_eq!(adapter.row_marginal(side, &ec), Some(sparse_apply(m, &ec)));
+    }
+    check_split_marginals(plan, matrix, &[&ea, &eb, &ec]);
+}
+
+fn sparse_apply(matrix: &SparseBinaryMatrix, v: &[F128]) -> Vec<F128> {
+    matrix
+        .rows
+        .iter()
+        .map(|row| row.iter().fold(F128::ZERO, |acc, &column| acc + v[column]))
+        .collect()
+}
+
+/// The fold's marginals: both matrices' column marginals at their own
+/// weights in one reverse walk, both row marginals in one forward walk, and
+/// a relation carrying the walk, whose lincheck circuit then walks every
+/// marginal and agrees with the gathering one.
+fn check_split_marginals(plan: &WalkPlan, matrix: &BlockR1cs, w: &[&[F128]; 3]) {
+    let [ea, eb, ec] = *w;
+    assert_eq!(
+        plan.transpose_ab(ea, eb).unwrap(),
+        (
+            sparse_transpose(&matrix.a_0, ea),
+            sparse_transpose(&matrix.b_0, eb)
+        )
+    );
+    assert_eq!(
+        plan.apply_ab(ec).unwrap(),
+        (sparse_apply(&matrix.a_0, ec), sparse_apply(&matrix.b_0, ec))
+    );
+    assert!(matches!(
+        plan.transpose_ab(ea, &eb[..eb.len() / 2]),
+        Err(WalkError::WeightCount { .. })
+    ));
+    assert!(matches!(
+        plan.apply_ab(&ec[..3]),
+        Err(WalkError::InvalidTransposeSize(3))
+    ));
+
+    let walked = matrix.clone().with_walk(Arc::new(plan.clone()));
+    let walking = walked.csc_lincheck_circuit();
+    let gathering = CscCircuit::from_matrices(&matrix.a_0, &matrix.b_0);
+    assert!(walking.walks() && !gathering.walks());
+    let alpha = F128::new(0x9abc, 0xdef0);
+    assert_eq!(
+        walking.fold_alpha_batched(alpha, ea),
+        gathering.fold_alpha_batched(alpha, ea)
+    );
+    assert_eq!(walking.fold_split(eb), gathering.fold_split(eb));
+    let ws = [(ea, eb), (eb, eb), (ec, ea)];
+    assert_eq!(walking.fold_split_many(&ws), gathering.fold_split_many(&ws));
+    for (side, m) in [(MatrixSide::A, &matrix.a_0), (MatrixSide::B, &matrix.b_0)] {
+        assert_eq!(walking.row_marginal(side, ec), Some(sparse_apply(m, ec)));
+        assert_eq!(gathering.row_marginal(side, ec), None);
+    }
 }
 
 fn dirty_trace(len: usize) -> ForwardTrace {

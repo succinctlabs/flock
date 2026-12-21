@@ -785,19 +785,29 @@ pub fn build_matrices() -> (SparseBinaryMatrix, SparseBinaryMatrix) {
     (to_mat(a_rows), to_mat(b_rows))
 }
 
-/// The base matrices, built once per process. They do not depend on the
-/// batch size — `build_block_r1cs` only threads `n_blocks_log` into `m` —
-/// and [`SparseBinaryMatrix`] shares its storage, so every block R1CS,
-/// gate table, and registry in the process reads this ONE 44M-nonzero set.
-fn shared_matrices() -> &'static (SparseBinaryMatrix, SparseBinaryMatrix) {
-    static MATRICES: OnceLock<(SparseBinaryMatrix, SparseBinaryMatrix)> = OnceLock::new();
-    MATRICES.get_or_init(build_matrices)
+/// The base matrices and their structural walk, built once per process from
+/// the DSL twin ([`super::blake3_dsl`]) placed at THIS layout
+/// ([`super::blake3_dsl::Blake3DslCircuit::hand_layout`]). One circuit and
+/// one layout give both. The matrices are [`build_matrices`]' entry for
+/// entry (`twin_is_build_matrices`).
+///
+/// They do not depend on the batch size — `build_block_r1cs` only threads
+/// `n_blocks_log` into `m` — and [`SparseBinaryMatrix`] shares its storage,
+/// so every block R1CS, gate table, and registry in the process reads this
+/// ONE 44M-nonzero set.
+fn twin() -> &'static super::dsl::AtLayout {
+    static TWIN: OnceLock<super::dsl::AtLayout> = OnceLock::new();
+    TWIN.get_or_init(|| {
+        let twin = super::blake3_dsl::build_blake3_circuit();
+        super::dsl::at_layout(twin.circuit(), &twin.hand_layout(), K_LOG, K_SKIP)
+    })
 }
 
 /// Build a [`BlockR1cs`] batching `2^n_blocks_log` independent BLAKE3
 /// compressions. `n_blocks_log ≥ 3` is required (lincheck needs `n_outer ≥ 8`).
+/// It carries its walk ([`twin`]), so its lincheck marginals walk the circuit.
 pub fn build_block_r1cs(n_blocks_log: usize) -> BlockR1cs {
-    let (a_0, b_0) = shared_matrices().clone();
+    let (a_0, b_0, walk) = twin().clone();
     build_block_r1cs_with_matrices(
         n_blocks_log,
         K_LOG,
@@ -809,6 +819,7 @@ pub fn build_block_r1cs(n_blocks_log: usize) -> BlockR1cs {
         // in every block. Requires padding blocks filled with valid compressions.
         Some(Z_CONST_POS),
     )
+    .with_walk(walk)
 }
 
 // ---------------------------------------------------------------------------
@@ -3186,6 +3197,44 @@ mod tests {
         let csc = CscCircuit::from_matrices(&a_0, &b_0);
         let got_csc = csc.fold_alpha_batched(alpha, &eq_inner);
         assert_eq!(expected, got_csc, "CSC fold mismatch");
+    }
+
+    /// The DSL twin placed at this layout is this relation. Its matrices are
+    /// [`build_matrices`]' entry for entry, so every digest of the relation
+    /// stays where the hand-written matrices put it, and its walk gives
+    /// their marginals in both directions. The relation's lincheck circuit
+    /// walks it and keeps the constant pin.
+    #[test]
+    fn twin_is_build_matrices() {
+        use flock_core::{lincheck::MatrixSide, matrix_fold::FoldMatrix};
+        let mut rng = Rng::new(0xB1A3_3A1C);
+        let (a_0, b_0) = build_matrices();
+        let (twin_a, twin_b, walk) = super::twin();
+        assert!(*twin_a.rows == *a_0.rows, "A_0 differs");
+        assert!(*twin_b.rows == *b_0.rows, "B_0 differs");
+        let [u_a, u_b, v] = [(); 3].map(|_| rng.f128_vec(K));
+        assert_eq!(
+            walk.transpose_ab(&u_a, &u_b).unwrap(),
+            (
+                FoldMatrix::col_marginal(&a_0, &u_a, K),
+                FoldMatrix::col_marginal(&b_0, &u_b, K)
+            )
+        );
+        assert_eq!(
+            walk.apply_ab(&v).unwrap(),
+            (
+                FoldMatrix::row_marginal(&a_0, &v, K),
+                FoldMatrix::row_marginal(&b_0, &v, K)
+            )
+        );
+        let r1cs = build_block_r1cs(3);
+        let lc = r1cs.csc_lincheck_circuit();
+        assert!(lc.walks());
+        assert_eq!(lc.const_pin_col(), Some(Z_CONST_POS));
+        assert_eq!(
+            lc.row_marginal(MatrixSide::B, &v),
+            Some(FoldMatrix::row_marginal(&b_0, &v, K))
+        );
     }
 
     /// to `pack_z_lincheck_from_packed(z)`.

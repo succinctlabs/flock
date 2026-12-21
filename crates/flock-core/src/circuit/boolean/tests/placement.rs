@@ -66,3 +66,70 @@ fn automatic_layout_groups_interleaved_words_and_preserves_identity_c() {
         Err(R1csBuildError::InvalidLayout(LayoutError::WrongCircuit))
     ));
 }
+
+/// An explicit layout puts every value where it is told, and the matrices
+/// and the walk lowered at it stay one relation. A value left out, two
+/// values in one position and a misaligned word are refused.
+#[test]
+fn explicit_layout_places_values_and_keeps_walk_and_matrices_together() {
+    let compiled = CircuitBuilder::compile(
+        Fields(vec![
+            ("input", ColumnRole::Input, 2, 4),
+            ("output", ColumnRole::Output, 2, 8),
+            ("intermediate", ColumnRole::Witness, 2, 1),
+        ]),
+        |b, cols| {
+            b.define_linear(cols[1][1], cols[0][1]);
+            b.define_and(cols[2][1], cols[0][0], cols[0][1]);
+            b.define_linear(cols[1][0], cols[2][1]);
+            b.define_linear(cols[2][0], cols[2][1]);
+        },
+    );
+    let cols = compiled.columns();
+    let circuit = compiled.circuit();
+    let layout_at = |placed: &[(ValueId, usize)]| {
+        let mut at = vec![usize::MAX; circuit.value_count()];
+        for &(value, position) in placed {
+            at[value.index()] = position;
+        }
+        circuit.layout_at(at)
+    };
+    // The words in the automatic layout's order reversed, the one last.
+    let placed = [
+        (cols[1][0], 0),
+        (cols[1][1], 1),
+        (cols[2][0], 2),
+        (cols[2][1], 3),
+        (cols[0][0], 8),
+        (cols[0][1], 9),
+        (circuit.one(), 15),
+    ];
+    let layout = layout_at(&placed).unwrap();
+    for &(value, position) in &placed {
+        assert_eq!(layout.value_position(value), Some(position));
+    }
+    assert_eq!(layout.useful_bits(), 16);
+    let matrix = circuit.to_block_r1cs_with_layout(4, 0, 0, &layout).unwrap();
+    let plan = circuit.walk_plan_with_layout(&layout).unwrap();
+    assert!(matrix.c0_is_identity());
+    for input in [[false, false], [false, true], [true, false], [true, true]] {
+        let walked = plan.forward(&input, 4).unwrap();
+        assert_eq!(walked.z[8..10], input);
+        assert_eq!(walked.z[..2], [input[0] & input[1], input[1]]);
+        assert!(walked.z[15]);
+        assert_eq!(walked.a_z, matrix.apply_a(&walked.z));
+        assert_eq!(walked.b_z, matrix.apply_b(&walked.z));
+        assert!(matrix.satisfies(&walked.z));
+    }
+
+    let refused = |placed: &[(ValueId, usize)]| {
+        assert_eq!(layout_at(placed), Err(LayoutError::InvalidPlacement));
+    };
+    refused(&placed[..6]);
+    let mut shared = placed;
+    shared[2].1 = 3;
+    refused(&shared);
+    let mut misaligned = placed;
+    (misaligned[4].1, misaligned[5].1) = (9, 10);
+    refused(&misaligned);
+}

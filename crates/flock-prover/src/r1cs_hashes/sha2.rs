@@ -45,7 +45,7 @@
 //!   each Ch / Maj AND row would blow up to thousands of terms.
 //! - `H_out[w]` — the public output of the compression.
 
-use std::array::from_fn;
+use std::{array::from_fn, sync::OnceLock};
 
 use flock_core::{
     lincheck::LincheckCircuit,
@@ -820,11 +820,26 @@ pub fn read_h_out(z: &[bool]) -> [u32; 8] {
 // BlockR1cs constructor
 // ───────────────────────────────────────────────────────────────────────────
 
+/// The base matrices and their structural walk, built once per process from
+/// the DSL twin ([`super::sha2_dsl`]) placed at THIS layout
+/// ([`super::sha2_dsl::Sha256DslCircuit::hand_layout`]). One circuit and one
+/// layout give both. The matrices are [`build_matrices`]' entry for entry
+/// (`twin_is_build_matrices`), and [`SparseBinaryMatrix`] shares its
+/// storage, so every relation in the process reads this one set.
+fn twin() -> &'static super::dsl::AtLayout {
+    static TWIN: OnceLock<super::dsl::AtLayout> = OnceLock::new();
+    TWIN.get_or_init(|| {
+        let twin = super::sha2_dsl::build_sha256_circuit();
+        super::dsl::at_layout(twin.circuit(), &twin.hand_layout(), K_LOG, K_SKIP)
+    })
+}
+
 /// Build a [`BlockR1cs`] for `2^n_blocks_log` SHA-256 compressions batched
 /// block-diagonally (one compression per block). `n_blocks_log ≥ 3` is the
-/// lincheck floor.
+/// lincheck floor. It carries its walk ([`twin`]), so its lincheck marginals
+/// walk the circuit.
 pub fn build_block_r1cs(n_blocks_log: usize) -> BlockR1cs {
-    let (a_0, b_0) = build_matrices();
+    let (a_0, b_0, walk) = twin().clone();
     build_block_r1cs_with_matrices(
         n_blocks_log,
         K_LOG,
@@ -836,6 +851,7 @@ pub fn build_block_r1cs(n_blocks_log: usize) -> BlockR1cs {
         // in every block. Requires padding blocks filled with valid compressions.
         Some(Z_CONST_POS),
     )
+    .with_walk(walk)
 }
 // ───────────────────────────────────────────────────────────────────────────
 // Lincheck circuit walker — the SAME `walk_rows` the matrix builder runs,
@@ -1784,6 +1800,44 @@ mod tests {
             hash_to_phys_bits, read_h_out, round_add_bits, sha256_compress,
         },
     };
+    /// The DSL twin placed at this layout is this relation. Its matrices are
+    /// [`build_matrices`]' entry for entry, so every digest of the relation
+    /// stays where the hand-written matrices put it, and its walk gives
+    /// their marginals in both directions. The relation's lincheck circuit
+    /// walks it and keeps the constant pin.
+    #[test]
+    fn twin_is_build_matrices() {
+        use flock_core::{lincheck::MatrixSide, matrix_fold::FoldMatrix};
+        let mut rng = Rng::new(0x5A25_6A1C);
+        let (a_0, b_0) = build_matrices();
+        let (twin_a, twin_b, walk) = super::twin();
+        assert!(*twin_a.rows == *a_0.rows, "A_0 differs");
+        assert!(*twin_b.rows == *b_0.rows, "B_0 differs");
+        let [u_a, u_b, v] = [(); 3].map(|_| rng.f128_vec(K));
+        assert_eq!(
+            walk.transpose_ab(&u_a, &u_b).unwrap(),
+            (
+                FoldMatrix::col_marginal(&a_0, &u_a, K),
+                FoldMatrix::col_marginal(&b_0, &u_b, K)
+            )
+        );
+        assert_eq!(
+            walk.apply_ab(&v).unwrap(),
+            (
+                FoldMatrix::row_marginal(&a_0, &v, K),
+                FoldMatrix::row_marginal(&b_0, &v, K)
+            )
+        );
+        let r1cs = build_block_r1cs(3);
+        let lc = r1cs.csc_lincheck_circuit();
+        assert!(lc.walks());
+        assert_eq!(lc.const_pin_col(), Some(Z_CONST_POS));
+        assert_eq!(
+            lc.row_marginal(MatrixSide::A, &v),
+            Some(FoldMatrix::row_marginal(&a_0, &v, K))
+        );
+    }
+
     /// The walker's constant-wire pin must equal the pin the R1CS itself
     /// declares — see the blake3 twin of this test.
     #[test]

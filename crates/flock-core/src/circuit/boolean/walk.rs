@@ -4,9 +4,11 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt;
 
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+
 use super::lowering::relation::RelationRef;
 use crate::field::F128;
-use crate::lincheck::LincheckCircuit;
+use crate::lincheck::{LincheckCircuit, MatrixSide};
 
 use super::{
     BooleanCircuit, CircuitId, ExpressionNode, LayoutError, LinearExprId, PhysicalLayout, RowId,
@@ -81,10 +83,12 @@ pub enum WalkError {
         actual: usize,
     },
     UnsatisfiedRow(RowId),
+    /// Row weights of different lengths; `c` is `None` for a walk that
+    /// takes no C weights.
     WeightCount {
         a: usize,
         b: usize,
-        c: usize,
+        c: Option<usize>,
     },
     InvalidTransposeSize(usize),
     BatchSizeOverflow {
@@ -124,10 +128,16 @@ impl fmt::Display for WalkError {
             Self::UnsatisfiedRow(row) => {
                 write!(f, "general constraint row {} is not satisfied", row.index())
             }
-            Self::WeightCount { a, b, c } => write!(
-                f,
-                "transpose weights must have one common length (A={a}, B={b}, C={c})"
-            ),
+            Self::WeightCount { a, b, c } => {
+                write!(
+                    f,
+                    "transpose weights must have one common length (A={a}, B={b}"
+                )?;
+                match c {
+                    Some(c) => write!(f, ", C={c})"),
+                    None => f.write_str(")"),
+                }
+            }
             Self::InvalidTransposeSize(size) => {
                 write!(f, "transpose weight count {size} is not a power of two")
             }
@@ -421,6 +431,114 @@ impl WalkPlan {
         self.transpose_inner(e_a, e_b, e_c, true)
     }
 
+    /// `(A_0ᵀ·w_a, B_0ᵀ·w_b)`: both matrices' column marginals, each at its
+    /// own row weight, in ONE reverse walk carrying an adjoint per matrix.
+    ///
+    /// This is the matrix fold's per-claim work (`u_iᵀA`, `u_iᵀB`) at
+    /// `O(edges)`. The materialized matrices substitute every virtual XOR
+    /// into the rows that read it, so their nonzeros outnumber the walk's
+    /// edges by orders of magnitude (BLAKE3: ~44M against ~145k).
+    pub fn transpose_ab(
+        &self,
+        w_a: &[F128],
+        w_b: &[F128],
+    ) -> Result<(Vec<F128>, Vec<F128>), WalkError> {
+        if w_a.len() != w_b.len() {
+            return Err(WalkError::WeightCount {
+                a: w_a.len(),
+                b: w_b.len(),
+                c: None,
+            });
+        }
+        self.validate_marginal_len(w_a.len())?;
+        let mut col_a = vec![F128::ZERO; w_a.len()];
+        let mut col_b = vec![F128::ZERO; w_a.len()];
+        let mut temporaries = vec![[F128::ZERO; 2]; self.stats.max_live_temporaries];
+        for action in self.actions.iter().rev() {
+            match action {
+                Action::Row {
+                    physical_row,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    add_lane(*lhs, 0, w_a[*physical_row], &mut col_a, &mut temporaries);
+                    add_lane(*rhs, 1, w_b[*physical_row], &mut col_b, &mut temporaries);
+                }
+                Action::Xor { output, terms } => {
+                    let [adj_a, adj_b] =
+                        std::mem::replace(&mut temporaries[*output], [F128::ZERO; 2]);
+                    for &term in terms.iter() {
+                        match term {
+                            Source::Zero => {}
+                            Source::Value(position) => {
+                                col_a[position] += adj_a;
+                                col_b[position] += adj_b;
+                            }
+                            Source::Temporary(slot) => {
+                                let t = &mut temporaries[slot];
+                                t[0] += adj_a;
+                                t[1] += adj_b;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        debug_assert!(temporaries.iter().flatten().all(|value| value.is_zero()));
+        Ok((col_a, col_b))
+    }
+
+    /// `(A_0·v, B_0·v)`: the row marginals of both matrices at one column
+    /// vector, in ONE forward walk. Every XOR node is evaluated at `v` once
+    /// and each row reads its two sides. Rows the plan does not hold
+    /// (padding) are zero, as are their matrix rows.
+    pub fn apply_ab(&self, v: &[F128]) -> Result<(Vec<F128>, Vec<F128>), WalkError> {
+        self.validate_marginal_len(v.len())?;
+        let mut a = vec![F128::ZERO; v.len()];
+        let mut b = vec![F128::ZERO; v.len()];
+        let mut temporaries = vec![F128::ZERO; self.stats.max_live_temporaries];
+        let read = |source: Source, temporaries: &[F128]| match source {
+            Source::Zero => F128::ZERO,
+            Source::Value(position) => v[position],
+            Source::Temporary(slot) => temporaries[slot],
+        };
+        for action in &self.actions {
+            match action {
+                Action::Xor { output, terms } => {
+                    // Sum first: the output may reuse a source slot.
+                    let value = terms
+                        .iter()
+                        .fold(F128::ZERO, |acc, &term| acc + read(term, &temporaries));
+                    temporaries[*output] = value;
+                }
+                Action::Row {
+                    physical_row,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    a[*physical_row] = read(*lhs, &temporaries);
+                    b[*physical_row] = read(*rhs, &temporaries);
+                }
+            }
+        }
+        Ok((a, b))
+    }
+
+    fn validate_marginal_len(&self, len: usize) -> Result<(), WalkError> {
+        if !len.is_power_of_two() {
+            return Err(WalkError::InvalidTransposeSize(len));
+        }
+        if len < self.useful_bits {
+            return Err(WalkError::Capacity {
+                required: self.useful_bits,
+                actual: len,
+            });
+        }
+        Ok(())
+    }
+
     fn transpose_inner(
         &self,
         e_a: &[F128],
@@ -432,7 +550,7 @@ impl WalkPlan {
             return Err(WalkError::WeightCount {
                 a: e_a.len(),
                 b: e_b.len(),
-                c: e_c.len(),
+                c: Some(e_c.len()),
             });
         }
         if !e_a.len().is_power_of_two() {
@@ -483,7 +601,11 @@ impl WalkPlan {
         Ok(z)
     }
 
-    fn fold_alpha_batched(&self, alpha: F128, eq: &[F128]) -> Result<Vec<F128>, WalkError> {
+    pub(crate) fn fold_alpha_batched(
+        &self,
+        alpha: F128,
+        eq: &[F128],
+    ) -> Result<Vec<F128>, WalkError> {
         if !eq.len().is_power_of_two() {
             return Err(WalkError::InvalidTransposeSize(eq.len()));
         }
@@ -552,6 +674,34 @@ impl LincheckCircuit for WalkLincheckCircuit<'_> {
         self.plan
             .fold_alpha_batched(alpha, eq_inner)
             .expect("adapter construction validated the lincheck capacity")
+    }
+
+    fn fold_split(&self, eq_inner: &[F128]) -> (Vec<F128>, Vec<F128>) {
+        self.fold_split_many(&[(eq_inner, eq_inner)]).remove(0)
+    }
+
+    /// One reverse walk per claim, the claims in parallel.
+    fn fold_split_many(&self, ws: &[(&[F128], &[F128])]) -> Vec<(Vec<F128>, Vec<F128>)> {
+        ws.par_iter()
+            .map(|(wa, wb)| {
+                assert_eq!(wa.len(), self.n_cols, "weight length must equal n_cols");
+                self.plan
+                    .transpose_ab(wa, wb)
+                    .expect("adapter construction validated the lincheck capacity")
+            })
+            .collect()
+    }
+
+    fn row_marginal(&self, side: MatrixSide, v: &[F128]) -> Option<Vec<F128>> {
+        assert_eq!(v.len(), self.n_cols, "vector length must equal n_cols");
+        let (a, b) = self
+            .plan
+            .apply_ab(v)
+            .expect("adapter construction validated the lincheck capacity");
+        Some(match side {
+            MatrixSide::A => a,
+            MatrixSide::B => b,
+        })
     }
 
     fn const_pin_col(&self) -> Option<usize> {
@@ -640,6 +790,21 @@ fn add_f128(source: Source, value: F128, values: &mut [F128], temporaries: &mut 
         Source::Zero => {}
         Source::Value(position) => values[position] += value,
         Source::Temporary(slot) => temporaries[slot] += value,
+    }
+}
+
+#[inline]
+fn add_lane(
+    source: Source,
+    lane: usize,
+    value: F128,
+    values: &mut [F128],
+    temporaries: &mut [[F128; 2]],
+) {
+    match source {
+        Source::Zero => {}
+        Source::Value(position) => values[position] += value,
+        Source::Temporary(slot) => temporaries[slot][lane] += value,
     }
 }
 
