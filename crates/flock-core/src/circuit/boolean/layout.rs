@@ -5,8 +5,9 @@ use std::fmt;
 use super::lowering::relation::RelationRef;
 use super::{BooleanCircuit, CircuitId, ColumnRole, RowId, ValueId};
 
-/// Witness and matrix positions. Input/advice/output/fixed words stay contiguous and aligned;
-/// everything else follows evaluation order. There is no manual placement API.
+/// Witness and matrix positions. Input/advice/output/fixed words stay contiguous and aligned.
+/// Automatic placement puts everything else in evaluation order; a layout fixed elsewhere is
+/// given value by value ([`BooleanCircuit::layout_at`]).
 #[derive(Clone, Debug)]
 pub struct PhysicalLayout {
     pub(super) circuit: CircuitId,
@@ -62,6 +63,28 @@ impl PhysicalLayout {
                 next = next.checked_add(1).ok_or(LayoutError::PositionOverflow)?;
             }
         }
+        Ok(Self::with_rows(circuit, value_positions, next))
+    }
+
+    /// Each value at `value_positions[value.index()]`, as
+    /// [`Self::value_positions`] indexes them: a circuit placed on a layout
+    /// fixed elsewhere, such as a hand-written witness generator's. Fails
+    /// unless every value has its own position and every input, advice,
+    /// output and fixed field is contiguous and aligned.
+    pub(super) fn at(
+        circuit: &BooleanCircuit,
+        value_positions: Vec<usize>,
+    ) -> Result<Self, LayoutError> {
+        if value_positions.len() != circuit.value_count() || value_positions.contains(&usize::MAX) {
+            return Err(LayoutError::InvalidPlacement);
+        }
+        let end = value_positions.iter().max().map_or(0, |&p| p + 1);
+        let layout = Self::with_rows(circuit, value_positions, end);
+        layout.validate_for(circuit)?;
+        Ok(layout)
+    }
+
+    fn with_rows(circuit: &BooleanCircuit, value_positions: Vec<usize>, end: usize) -> Self {
         // Definition-only circuits retain identity C. General equations keep their order.
         let row_positions = if circuit.row_count() == circuit.value_count() {
             circuit
@@ -72,12 +95,12 @@ impl PhysicalLayout {
         } else {
             (0..circuit.row_count()).collect()
         };
-        Ok(Self {
+        Self {
             circuit: circuit.id,
             value_positions,
             row_positions,
-            useful_bits: next.max(circuit.row_count()),
-        })
+            useful_bits: end.max(circuit.row_count()),
+        }
     }
 
     pub fn value_position(&self, value: ValueId) -> Option<usize> {

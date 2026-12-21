@@ -256,11 +256,10 @@ impl BlockR1cs {
         })
     }
 
-    /// Attach the structural walk that reproduces `a_0`/`b_0` — the plan this
-    /// relation was lowered with, or one relabeled onto its layout
-    /// ([`WalkPlan::relabeled`]). The lincheck marginals then walk it. The
-    /// walk is not checked against the matrices here (that is one pass over
-    /// every nonzero); its builders test the equality.
+    /// Attach the structural walk that reproduces `a_0`/`b_0`: the plan
+    /// compiled from the circuit and the layout they were lowered from. The
+    /// lincheck marginals then walk it. The walk is not checked against the
+    /// matrices here (that is one pass over every nonzero).
     pub fn with_walk(mut self, walk: Arc<WalkPlan>) -> Self {
         assert!(
             walk.useful_bits() <= self.k(),

@@ -7,7 +7,7 @@ use flock_core::circuit::boolean::{
 };
 use flock_core::r1cs::BlockR1cs;
 
-use super::{ProjectionCache, sha2};
+use super::{ProjectionCache, dsl::Placement, sha2};
 
 mod columns;
 mod eval;
@@ -74,6 +74,51 @@ impl Sha256DslCircuit {
         self.circuit()
             .walk_plan_with_layout(&self.layout)
             .expect("the fixed SHA-256 aligned layout must be valid")
+    }
+
+    /// The hand-written relation's layout ([`sha2`]) as a placement of this
+    /// circuit: the same fields, grouped by kind where the automatic layout
+    /// follows evaluation order.
+    pub(crate) fn hand_layout(&self) -> PhysicalLayout {
+        let c = self.compiled.columns();
+        let mut at = Placement::new(self.circuit(), sha2::Z_CONST_POS);
+        at.place(c.h_in.as_flattened(), sha2::H_BASE);
+        at.place(c.message.as_flattened(), sha2::M_BASE);
+        at.place(c.h_out.as_flattened(), sha2::H_OUT_BASE);
+        for (step, add) in c.schedule.iter().enumerate() {
+            let base = sha2::SCHED_CARRY_BASE + step * sha2::SCHED_ADD_BITS;
+            at.place(&add.majority_first_product, base + sha2::SC_MAJ1);
+            at.place(&add.majority_second_product, base + sha2::SC_MAJ2);
+            at.place(&add.ripple_product, base + sha2::SC_RIP);
+        }
+        for (r, round) in c.rounds.iter().enumerate() {
+            at.place(
+                &round.choose_product,
+                sha2::CH_AND_BASE + r * sha2::WORD_BITS,
+            );
+            at.place(
+                &round.majority_product,
+                sha2::MAJ_AND_BASE + r * sha2::WORD_BITS,
+            );
+            let base = sha2::ROUND_BASE[r];
+            at.place(&round.t1.majority_first_product, base + sha2::RC_MAJ1);
+            at.place(&round.t1.majority_second_product, base + sha2::RC_MAJ2);
+            at.place(&round.t1.ripple_product, base + sha2::RC_RIP);
+            at.place(&round.a_new.majority_product, base + sha2::RC_AMAJ);
+            at.place(&round.a_new.ripple_product, base + sha2::RC_ARIP);
+            at.place(&round.e_new.carry_product, base + sha2::RC_ENEW);
+            at.place(&round.add_constant.carry_product, base + sha2::RC_ADDK);
+            if let Some(state) = &round.state {
+                let slot = r / sha2::EA_PERIOD * sha2::WORD_BITS;
+                at.place(&state.e, sha2::E_NEW_BASE + slot);
+                at.place(&state.a, sha2::A_NEW_BASE + slot);
+            }
+        }
+        for (word, add) in c.output_add.iter().enumerate() {
+            let base = sha2::OUT_CARRY_BASE + word * sha2::CARRIES_PER_ADD;
+            at.place(&add.carry_product, base);
+        }
+        at.layout(self.circuit())
     }
 }
 

@@ -430,10 +430,11 @@ impl<'a> LincheckCircuit for SparseMatrixCircuit<'a> {
 /// above) — do it once at setup, e.g. via
 /// [`crate::r1cs::BlockR1cs::csc_lincheck_circuit`].
 ///
-/// A relation lowered from a circuit carries its structural walk
-/// ([`crate::r1cs::BlockR1cs::with_walk`]), and then every marginal walks
-/// the circuit instead ([`Self::from_walk`]): `O(edges)` where the gathers
-/// pay `O(nnz)`. The materialized rows substitute each virtual XOR into
+/// A relation given its structural walk
+/// ([`crate::r1cs::BlockR1cs::with_walk`]: a Boolean gate's, and the hash
+/// relations lowered from their DSL twins; lowering alone attaches none) has
+/// every marginal walk the circuit instead ([`Self::from_walk`]): `O(edges)`
+/// where the gathers pay `O(nnz)`. The materialized rows substitute each virtual XOR into
 /// every row that reads it, so on BLAKE3 the walk touches ~145k edges
 /// against ~44M nonzeros — 0.28 ms against 12.8 ms for one claim's split
 /// marginals on one M4 core. No CSC arrays are built then.
@@ -659,7 +660,10 @@ impl LincheckCircuit for CscCircuit {
         out
     }
 
-    /// One forward walk when the relation carries its walk.
+    /// One forward walk when the relation carries its walk. The walk
+    /// evaluates every XOR node whichever side is asked for, so the other
+    /// side costs one store per row. The fold's A and B marginals cannot
+    /// share a walk: each fold samples its own column point.
     fn row_marginal(&self, side: MatrixSide, v: &[F128]) -> Option<Vec<F128>> {
         let walk = self.walk.as_ref()?;
         assert_eq!(v.len(), self.n_cols);

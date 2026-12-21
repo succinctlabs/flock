@@ -4,9 +4,11 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt;
 
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+
 use super::lowering::relation::RelationRef;
 use crate::field::F128;
-use crate::lincheck::LincheckCircuit;
+use crate::lincheck::{LincheckCircuit, MatrixSide};
 
 use super::{
     BooleanCircuit, CircuitId, ExpressionNode, LayoutError, LinearExprId, PhysicalLayout, RowId,
@@ -81,10 +83,12 @@ pub enum WalkError {
         actual: usize,
     },
     UnsatisfiedRow(RowId),
+    /// Row weights of different lengths; `c` is `None` for a walk that
+    /// takes no C weights.
     WeightCount {
         a: usize,
         b: usize,
-        c: usize,
+        c: Option<usize>,
     },
     InvalidTransposeSize(usize),
     BatchSizeOverflow {
@@ -108,9 +112,6 @@ pub enum WalkError {
         row: RowId,
     },
     IdentityCRequired,
-    /// [`WalkPlan::relabeled`]: a position the plan reads has no image in
-    /// the new layout, or two share one (`usize::MAX`).
-    Relabel(usize),
 }
 
 impl fmt::Display for WalkError {
@@ -127,10 +128,16 @@ impl fmt::Display for WalkError {
             Self::UnsatisfiedRow(row) => {
                 write!(f, "general constraint row {} is not satisfied", row.index())
             }
-            Self::WeightCount { a, b, c } => write!(
-                f,
-                "transpose weights must have one common length (A={a}, B={b}, C={c})"
-            ),
+            Self::WeightCount { a, b, c } => {
+                write!(
+                    f,
+                    "transpose weights must have one common length (A={a}, B={b}"
+                )?;
+                match c {
+                    Some(c) => write!(f, ", C={c})"),
+                    None => f.write_str(")"),
+                }
+            }
             Self::InvalidTransposeSize(size) => {
                 write!(f, "transpose weight count {size} is not a power of two")
             }
@@ -162,10 +169,6 @@ impl fmt::Display for WalkError {
             ),
             Self::IdentityCRequired => {
                 f.write_str("identity-C walk requested for a non-identity C relation")
-            }
-            Self::Relabel(usize::MAX) => f.write_str("relabeling maps two positions to one"),
-            Self::Relabel(position) => {
-                write!(f, "relabeling leaves position {position} without an image")
             }
         }
     }
@@ -444,7 +447,7 @@ impl WalkPlan {
             return Err(WalkError::WeightCount {
                 a: w_a.len(),
                 b: w_b.len(),
-                c: w_b.len(),
+                c: None,
             });
         }
         self.validate_marginal_len(w_a.len())?;
@@ -523,98 +526,6 @@ impl WalkPlan {
         Ok((a, b))
     }
 
-    /// The same walk over a relabeled layout: `map[p]` is the new position
-    /// of old position `p` (rows and values alike, as `C = I` makes a row's
-    /// position its defined value's), and `useful_bits` the new layout's
-    /// prefix. Every position the plan reads must map, injectively.
-    ///
-    /// This lets a relation that was laid out by hand, with the same values
-    /// in other positions, take the compiled walk of its DSL twin.
-    pub fn relabeled(&self, map: &[usize], useful_bits: usize) -> Result<Self, WalkError> {
-        let at = |position: usize| -> Result<usize, WalkError> {
-            match map.get(position) {
-                Some(&new) if new < useful_bits => Ok(new),
-                _ => Err(WalkError::Relabel(position)),
-            }
-        };
-        let mut targets: Vec<usize> = self
-            .occupied_positions
-            .iter()
-            .map(|&p| at(p))
-            .collect::<Result<_, _>>()?;
-        targets.sort_unstable();
-        if targets.windows(2).any(|w| w[0] == w[1]) {
-            return Err(WalkError::Relabel(usize::MAX));
-        }
-        let source = |s: Source| -> Result<Source, WalkError> {
-            Ok(match s {
-                Source::Value(position) => Source::Value(at(position)?),
-                other => other,
-            })
-        };
-        let actions = self
-            .actions
-            .iter()
-            .map(|action| {
-                Ok(match action {
-                    Action::Xor { output, terms } => Action::Xor {
-                        output: *output,
-                        terms: terms
-                            .iter()
-                            .map(|&t| source(t))
-                            .collect::<Result<_, WalkError>>()?,
-                    },
-                    Action::Row {
-                        id,
-                        physical_row,
-                        kind,
-                        lhs,
-                        rhs,
-                        result,
-                        output,
-                    } => Action::Row {
-                        id: *id,
-                        physical_row: at(*physical_row)?,
-                        kind: *kind,
-                        lhs: source(*lhs)?,
-                        rhs: source(*rhs)?,
-                        result: source(*result)?,
-                        output: output.map(at).transpose()?,
-                    },
-                })
-            })
-            .collect::<Result<Vec<_>, WalkError>>()?;
-        let remap = |positions: &[usize]| {
-            positions
-                .iter()
-                .map(|&p| at(p))
-                .collect::<Result<Vec<_>, _>>()
-        };
-        Ok(Self {
-            circuit: self.circuit,
-            actions,
-            input_positions: remap(&self.input_positions)?,
-            initialized_zero_positions: remap(&self.initialized_zero_positions)?,
-            one_position: at(self.one_position)?,
-            useful_bits,
-            c_is_identity: self.c_is_identity,
-            occupied_positions: targets,
-            expression_fanout: self.expression_fanout.clone(),
-            stats: self.stats,
-            sliced: std::sync::OnceLock::new(),
-        })
-    }
-
-    /// Every position a row or a materialized value occupies, ascending.
-    pub fn occupied_positions(&self) -> &[usize] {
-        &self.occupied_positions
-    }
-
-    /// The position of the statement-level constant one.
-    pub const fn one_position(&self) -> usize {
-        self.one_position
-    }
-
     fn validate_marginal_len(&self, len: usize) -> Result<(), WalkError> {
         if !len.is_power_of_two() {
             return Err(WalkError::InvalidTransposeSize(len));
@@ -639,7 +550,7 @@ impl WalkPlan {
             return Err(WalkError::WeightCount {
                 a: e_a.len(),
                 b: e_b.len(),
-                c: e_c.len(),
+                c: Some(e_c.len()),
             });
         }
         if !e_a.len().is_power_of_two() {
@@ -763,6 +674,34 @@ impl LincheckCircuit for WalkLincheckCircuit<'_> {
         self.plan
             .fold_alpha_batched(alpha, eq_inner)
             .expect("adapter construction validated the lincheck capacity")
+    }
+
+    fn fold_split(&self, eq_inner: &[F128]) -> (Vec<F128>, Vec<F128>) {
+        self.fold_split_many(&[(eq_inner, eq_inner)]).remove(0)
+    }
+
+    /// One reverse walk per claim, the claims in parallel.
+    fn fold_split_many(&self, ws: &[(&[F128], &[F128])]) -> Vec<(Vec<F128>, Vec<F128>)> {
+        ws.par_iter()
+            .map(|(wa, wb)| {
+                assert_eq!(wa.len(), self.n_cols, "weight length must equal n_cols");
+                self.plan
+                    .transpose_ab(wa, wb)
+                    .expect("adapter construction validated the lincheck capacity")
+            })
+            .collect()
+    }
+
+    fn row_marginal(&self, side: MatrixSide, v: &[F128]) -> Option<Vec<F128>> {
+        assert_eq!(v.len(), self.n_cols, "vector length must equal n_cols");
+        let (a, b) = self
+            .plan
+            .apply_ab(v)
+            .expect("adapter construction validated the lincheck capacity");
+        Some(match side {
+            MatrixSide::A => a,
+            MatrixSide::B => b,
+        })
     }
 
     fn const_pin_col(&self) -> Option<usize> {

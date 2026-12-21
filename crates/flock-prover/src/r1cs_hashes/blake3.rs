@@ -96,15 +96,9 @@
 //!   are "free" witness bits. PCS-level openings at fixed indices will
 //!   eventually pin them to claimed public inputs.
 
-use std::{
-    array::from_fn,
-    mem::take,
-    slice::from_raw_parts_mut,
-    sync::{Arc, OnceLock},
-};
+use std::{array::from_fn, mem::take, slice::from_raw_parts_mut, sync::OnceLock};
 
 use flock_core::{
-    circuit::boolean::WalkPlan,
     lincheck::LincheckCircuit,
     pcs::{
         Commitment, PcsParams,
@@ -791,47 +785,29 @@ pub fn build_matrices() -> (SparseBinaryMatrix, SparseBinaryMatrix) {
     (to_mat(a_rows), to_mat(b_rows))
 }
 
-/// The base matrices, built once per process. They do not depend on the
-/// batch size — `build_block_r1cs` only threads `n_blocks_log` into `m` —
-/// and [`SparseBinaryMatrix`] shares its storage, so every block R1CS,
-/// gate table, and registry in the process reads this ONE 44M-nonzero set.
-fn shared_matrices() -> &'static (SparseBinaryMatrix, SparseBinaryMatrix) {
-    static MATRICES: OnceLock<(SparseBinaryMatrix, SparseBinaryMatrix)> = OnceLock::new();
-    MATRICES.get_or_init(build_matrices)
-}
-
-/// The structural walk of THIS layout: the DSL twin's walk
-/// ([`super::blake3_dsl`]) relabeled onto it, built once per process.
+/// The base matrices and their structural walk, built once per process from
+/// the DSL twin ([`super::blake3_dsl`]) placed at THIS layout
+/// ([`super::blake3_dsl::Blake3DslCircuit::hand_layout`]). One circuit and
+/// one layout give both. The matrices are [`build_matrices`]' entry for
+/// entry (`twin_is_build_matrices`).
 ///
-/// The two are one circuit. The DSL puts its I/O words at its own aligned
-/// offsets and the constant one first. The map comes from matching values
-/// ([`super::dsl::relabel_onto`]); `layout_walk_reproduces_matrices` checks
-/// the result against [`build_matrices`].
-pub fn layout_walk() -> Arc<WalkPlan> {
-    static WALK: OnceLock<Arc<WalkPlan>> = OnceLock::new();
-    WALK.get_or_init(|| {
-        let plan = super::blake3_dsl::build_blake3_circuit().walk_plan();
-        let walk = super::dsl::relabel_onto(&plan, USEFUL_BITS, |rng| {
-            let cv: [u32; 8] = from_fn(|_| rng.next_u32());
-            let m: [u32; 16] = from_fn(|_| rng.next_u32());
-            let (counter, block_len, flags) = (rng.next_u64(), rng.next_u32(), rng.next_u32());
-            let mut zab = [(); 3].map(|_| vec![0u64; K / 64]);
-            let [z, a, b] = &mut zab;
-            build_block_witness_ab_packed_into(&cv, &m, counter, block_len, flags, z, a, b);
-            let params = [counter as u32, (counter >> 32) as u32, block_len, flags];
-            ([cv.as_slice(), &m, &params].concat(), zab)
-        })
-        .expect("the BLAKE3 DSL twin is this circuit");
-        Arc::new(walk)
+/// They do not depend on the batch size — `build_block_r1cs` only threads
+/// `n_blocks_log` into `m` — and [`SparseBinaryMatrix`] shares its storage,
+/// so every block R1CS, gate table, and registry in the process reads this
+/// ONE 44M-nonzero set.
+fn twin() -> &'static super::dsl::AtLayout {
+    static TWIN: OnceLock<super::dsl::AtLayout> = OnceLock::new();
+    TWIN.get_or_init(|| {
+        let twin = super::blake3_dsl::build_blake3_circuit();
+        super::dsl::at_layout(twin.circuit(), &twin.hand_layout(), K_LOG, K_SKIP)
     })
-    .clone()
 }
 
 /// Build a [`BlockR1cs`] batching `2^n_blocks_log` independent BLAKE3
 /// compressions. `n_blocks_log ≥ 3` is required (lincheck needs `n_outer ≥ 8`).
-/// It carries [`layout_walk`], so its lincheck marginals walk the circuit.
+/// It carries its walk ([`twin`]), so its lincheck marginals walk the circuit.
 pub fn build_block_r1cs(n_blocks_log: usize) -> BlockR1cs {
-    let (a_0, b_0) = shared_matrices().clone();
+    let (a_0, b_0, walk) = twin().clone();
     build_block_r1cs_with_matrices(
         n_blocks_log,
         K_LOG,
@@ -843,7 +819,7 @@ pub fn build_block_r1cs(n_blocks_log: usize) -> BlockR1cs {
         // in every block. Requires padding blocks filled with valid compressions.
         Some(Z_CONST_POS),
     )
-    .with_walk(layout_walk())
+    .with_walk(walk)
 }
 
 // ---------------------------------------------------------------------------
@@ -3223,18 +3199,19 @@ mod tests {
         assert_eq!(expected, got_csc, "CSC fold mismatch");
     }
 
-    /// [`layout_walk`], the DSL twin's walk relabeled onto this layout,
-    /// reproduces [`build_matrices`] in both directions. One random weight
-    /// per side pins each matrix (a wrong entry survives a random F128
-    /// linear form with probability 2^-128), and the forward row marginals
-    /// at a random vector pin them again. The relation's lincheck circuit
+    /// The DSL twin placed at this layout is this relation. Its matrices are
+    /// [`build_matrices`]' entry for entry, so every digest of the relation
+    /// stays where the hand-written matrices put it, and its walk gives
+    /// their marginals in both directions. The relation's lincheck circuit
     /// walks it and keeps the constant pin.
     #[test]
-    fn layout_walk_reproduces_matrices() {
+    fn twin_is_build_matrices() {
         use flock_core::{lincheck::MatrixSide, matrix_fold::FoldMatrix};
         let mut rng = Rng::new(0xB1A3_3A1C);
         let (a_0, b_0) = build_matrices();
-        let walk = super::layout_walk();
+        let (twin_a, twin_b, walk) = super::twin();
+        assert!(*twin_a.rows == *a_0.rows, "A_0 differs");
+        assert!(*twin_b.rows == *b_0.rows, "B_0 differs");
         let [u_a, u_b, v] = [(); 3].map(|_| rng.f128_vec(K));
         assert_eq!(
             walk.transpose_ab(&u_a, &u_b).unwrap(),

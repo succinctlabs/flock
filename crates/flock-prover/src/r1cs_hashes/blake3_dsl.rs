@@ -7,7 +7,7 @@ use flock_core::circuit::boolean::{
 };
 use flock_core::r1cs::BlockR1cs;
 
-use super::{ProjectionCache, blake3};
+use super::{ProjectionCache, blake3, dsl::Placement};
 
 mod columns;
 mod eval;
@@ -91,6 +91,41 @@ impl Blake3DslCircuit {
         self.circuit()
             .walk_plan_with_layout(&self.layout)
             .expect("the fixed BLAKE3 aligned layout must be valid")
+    }
+
+    /// The hand-written relation's layout ([`blake3`]) as a placement of
+    /// this circuit. The two declare the same words, and a G block's carries
+    /// follow each other in the order the hand-written generator writes
+    /// them.
+    pub(crate) fn hand_layout(&self) -> PhysicalLayout {
+        let c = self.compiled.columns();
+        let mut at = Placement::new(self.circuit(), blake3::Z_CONST_POS);
+        at.place(c.cv.as_flattened(), blake3::CV_BASE);
+        at.place(c.message.as_flattened(), blake3::M_BASE);
+        at.place(c.counter.as_flattened(), blake3::T_LO_BASE);
+        at.place(&c.block_len, blake3::BLEN_BASE);
+        at.place(&c.flags, blake3::FLAGS_BASE);
+        at.place(c.out_lo.as_flattened(), blake3::OUT_LO_BASE);
+        at.place(c.out_hi.as_flattened(), blake3::OUT_HI_BASE);
+        for (g, block) in c.rounds.iter().flatten().enumerate() {
+            let c_first: &[_] = match &block.c_first {
+                FirstC::Constant(add) => &add.carry_product,
+                FirstC::Variable(add) => &add.carry_product,
+            };
+            let mut next = blake3::G_BASE[g];
+            for carries in [
+                &block.a_first.majority_product[..],
+                &block.a_first.ripple_product,
+                c_first,
+                &block.a_second.majority_product,
+                &block.a_second.ripple_product,
+                &block.c_second.carry_product,
+            ] {
+                at.place(carries, next);
+                next += carries.len();
+            }
+        }
+        at.layout(self.circuit())
     }
 }
 

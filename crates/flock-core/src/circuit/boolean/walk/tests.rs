@@ -51,6 +51,12 @@ fn check_transpose(plan: &WalkPlan, matrix: &BlockR1cs) {
         adapter.fold_alpha_batched(alpha, &ea),
         sparse.fold_alpha_batched(alpha, &ea)
     );
+    assert_eq!(adapter.fold_split(&eb), sparse.fold_split(&eb));
+    let ws = [(&ea[..], &eb[..]), (&ec[..], &ea[..])];
+    assert_eq!(adapter.fold_split_many(&ws), sparse.fold_split_many(&ws));
+    for (side, m) in [(MatrixSide::A, &matrix.a_0), (MatrixSide::B, &matrix.b_0)] {
+        assert_eq!(adapter.row_marginal(side, &ec), Some(sparse_apply(m, &ec)));
+    }
     check_split_marginals(plan, matrix, &[&ea, &eb, &ec]);
 }
 
@@ -104,55 +110,6 @@ fn check_split_marginals(plan: &WalkPlan, matrix: &BlockR1cs, w: &[&[F128]; 3]) 
         assert_eq!(walking.row_marginal(side, ec), Some(sparse_apply(m, ec)));
         assert_eq!(gathering.row_marginal(side, ec), None);
     }
-}
-
-/// A walk relabeled by a bijection of its positions is the walk of the
-/// matrices relabeled the same way (rows and columns alike); a map that
-/// leaves a read position without an image, or merges two, is refused.
-#[test]
-fn relabeled_walk_is_the_relabeled_relation() {
-    let circuit = batch_fixture(LoweringMode::RequireIdentityC);
-    let plan = circuit.walk_plan().unwrap();
-    let matrix = circuit.to_block_r1cs(8, 0, 0).unwrap();
-    let n = 1 << matrix.k_log;
-    let useful = plan.useful_bits();
-    let map: Vec<usize> = (0..useful).map(|p| useful - 1 - p).collect();
-    let moved = plan.relabeled(&map, useful).unwrap();
-    assert_eq!(moved.useful_bits(), useful);
-    assert_eq!(moved.one_position(), map[plan.one_position()]);
-    let relabel = |m: &SparseBinaryMatrix| {
-        let mut rows = vec![Vec::new(); n];
-        for (r, row) in m.rows.iter().enumerate() {
-            if !row.is_empty() {
-                rows[map[r]] = row.iter().map(|&c| map[c]).collect();
-            }
-        }
-        SparseBinaryMatrix::new(n, n, rows)
-    };
-    let (a, b) = (relabel(&matrix.a_0), relabel(&matrix.b_0));
-    let [ea, eb, ec] = [51, 52, 53].map(|seed| weights(n, seed));
-    assert_eq!(
-        moved.transpose_ab(&ea, &eb).unwrap(),
-        (sparse_transpose(&a, &ea), sparse_transpose(&b, &eb))
-    );
-    assert_eq!(
-        moved.apply_ab(&ec).unwrap(),
-        (sparse_apply(&a, &ec), sparse_apply(&b, &ec))
-    );
-
-    let occupied = plan.occupied_positions();
-    let mut unmapped = map.clone();
-    unmapped[occupied[0]] = usize::MAX;
-    assert_eq!(
-        plan.relabeled(&unmapped, useful).unwrap_err(),
-        WalkError::Relabel(occupied[0])
-    );
-    let mut merged = map.clone();
-    merged[occupied[0]] = merged[occupied[1]];
-    assert_eq!(
-        plan.relabeled(&merged, useful).unwrap_err(),
-        WalkError::Relabel(usize::MAX)
-    );
 }
 
 fn dirty_trace(len: usize) -> ForwardTrace {

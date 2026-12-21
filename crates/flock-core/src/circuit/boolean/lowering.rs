@@ -88,6 +88,12 @@ impl BooleanCircuit {
         PhysicalLayout::new(self)
     }
 
+    /// Place each value at `value_positions[value.index()]` instead of
+    /// automatically ([`PhysicalLayout::at`]).
+    pub fn layout_at(&self, value_positions: Vec<usize>) -> Result<PhysicalLayout, LayoutError> {
+        PhysicalLayout::at(self, value_positions)
+    }
+
     /// Deterministic digest of the authored local relation and input/output/fixed field shape.
     /// Runtime circuit IDs, advice labels, internal field metadata, and interactions are excluded.
     pub fn structure_digest(&self) -> [u8; 32] {
